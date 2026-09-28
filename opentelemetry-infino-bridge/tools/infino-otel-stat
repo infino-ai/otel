@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+"""infino-otel-stat: a vmstat-style realtime monitor for the daemon.
+
+Polls the daemon's Prometheus ``/metrics`` endpoint every N seconds (default
+5, minimum 1) and prints a one-line-per-sample table of rolling rates:
+
+- current time (HH:MM:SS)
+- messages received / sec from NATS (dequeue into the daemon, all signals)
+- rows received / sec from NATS (decoded off the wire, all signals)
+- bytes received / sec from NATS (estimated, all signals)
+- rows appended / sec to Infino (all signals)
+- bytes appended / sec to Infino (all signals)
+- Infino errors / sec (all signals, all types)
+- pending messages (gauge, current un-acked total)
+- backlog (gauge, messages still in the NATS stream awaiting delivery — the
+  upstream queue depth, only visible with pull consumption)
+
+The ``rcvd (nats)`` line reports what the daemon pulled off JetStream
+(messages, rows, bytes decoded off the wire); the ``append (infino)`` line
+reports what was durably written to Infino (rows, bytes). Comparing the two
+lines 1:1 shows how many rows are in flight between NATS-dequeue and the
+durable write. ``received/s`` (messages) is the rate at which the daemon
+dequeues messages off the JetStream consumer
+(``infino_otel_messages_received_total``). It is *not* the OTel Collector's
+enqueue into NATS (the daemon never sees that) — it counts as soon as a
+message is fetched. Comparing ``received/s`` against ``rows/s`` (durable
+writes) shows backlog pressure: when Infino is the bottleneck, ``received/s``
+lagging ``rows/s`` while BACKLOG climbs means the pull is not keeping up.
+
+BACKLOG is the server-side gauge (``infino_otel_nats_backlog``): messages
+still in the stream awaiting delivery to the consumer. With pull consumption
+the daemon only sees what it fetches, so this is the direct view of upstream
+queue depth — a sustained non-zero BACKLOG with a flat ``received/s`` means
+nobody is pulling (or the pull is starved).
+
+This gives higher-resolution, at-a-glance throughput than standing up a
+Prometheus + Grafana pipeline, for benchmarking and load testing.
+
+It is deliberately **stdlib-only** (``urllib`` + ``argparse`` + ``time``) so it
+runs anywhere Python 3 does — on the host, or inside the container — with no
+third-party dependencies.
+
+Rates are computed as the delta between consecutive samples divided by the
+elapsed wall-clock time, so they stay accurate even if the poll interval
+drifts. The first sample has no prior reference and shows ``-`` for the rate
+columns. If a counter decreases between samples (the daemon restarted, so
+every counter dropped to zero), the affected line shows ``reset`` instead of
+a rate; the next sample deltas from the new baseline as usual.
+
+Usage:
+    tools/infino-otel-stat [--interval N] [--url URL] [--count N]
+    python3 tools/infino-otel-stat [--interval N] [--url URL] [--count N]
+
+    (In the daemon container the tool is installed as `infino-otel-stat`.)
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import sys
+import time
+import urllib.request
+from datetime import datetime
+
+# Default Prometheus endpoint. The daemon binds 0.0.0.0 inside the container;
+# from the host the compose port mapping exposes it on localhost:8080.
+DEFAULT_URL = "http://127.0.0.1:8080/metrics"
+DEFAULT_INTERVAL = 5.0
+MIN_INTERVAL = 1.0
+REQUEST_TIMEOUT = 3.0
+
+# Counter metric names we compute rates for (summed across all label sets).
+# The ``_total`` suffix is part of the exposed name.
+RATE_METRICS = {
+    "received": "infino_otel_messages_received_total",
+    "rows_received": "infino_otel_rows_received_total",
+    "bytes_received": "infino_otel_bytes_received_total",
+    "rows": "infino_otel_infino_rows_appended_total",
+    "bytes": "infino_otel_infino_bytes_appended_total",
+    "errors": "infino_otel_infino_errors_total",
+}
+# Gauge metric names (current value, summed across label sets).
+PENDING_METRIC = "infino_otel_pending_messages"
+BACKLOG_METRIC = "infino_otel_nats_backlog"
+
+
+def _fetch(url: str) -> str:
+    """Fetch and return the /metrics body as text."""
+    with urllib.request.urlopen(url, timeout=REQUEST_TIMEOUT) as r:
+        return r.read().decode("utf-8", errors="replace")
+
+
+def _sum_counter(text: str, name: str) -> float:
+    """Sum the value of every sample line for ``name`` (all label sets)."""
+    pattern = re.compile(r"^" + re.escape(name) + r"\{[^}]*\} (-?[0-9.eE+]+)\s*$")
+    total = 0.0
+    for line in text.splitlines():
+        m = pattern.match(line)
+        if m:
+            total += float(m.group(1))
+    return total
+
+
+def _read(url: str) -> dict:
+    """Fetch /metrics and reduce it to the values we display."""
+    text = _fetch(url)
+    return {
+        "received": _sum_counter(text, RATE_METRICS["received"]),
+        "rows_received": _sum_counter(text, RATE_METRICS["rows_received"]),
+        "bytes_received": _sum_counter(text, RATE_METRICS["bytes_received"]),
+        "rows": _sum_counter(text, RATE_METRICS["rows"]),
+        "bytes": _sum_counter(text, RATE_METRICS["bytes"]),
+        "errors": _sum_counter(text, RATE_METRICS["errors"]),
+        "pending": _sum_counter(text, PENDING_METRIC),
+        "backlog": _sum_counter(text, BACKLOG_METRIC),
+    }
+
+
+def _fmt_rate(value: float | None) -> str:
+    if value is None:
+        return "-"
+    if value >= 1_000_000:
+        return f"{value / 1_000_000:.2f}M"
+    if value >= 1_000:
+        return f"{value / 1_000:.2f}k"
+    return f"{value:.1f}"
+
+
+def _fmt_bytes(value: float | None) -> str:
+    if value is None:
+        return "-"
+    if value >= 1024**2:
+        return f"{value / 1024**2:.2f}MiB"
+    if value >= 1024:
+        return f"{value / 1024:.2f}KiB"
+    return f"{value:.0f}B"
+
+
+def _rates(cur: dict, prev: dict | None, now: float, prev_t: float | None) -> dict:
+    """Compute per-second rates for the delta between two samples.
+
+    Returns a dict with ``msg_s`` / ``rows_s`` / ``bytes_s`` / ``errors_s``,
+    each ``None`` when there is no prior sample (first read) or when the
+    underlying counters decreased (a daemon reset). Rates are the counter
+    delta divided by the elapsed wall-clock time, so they stay accurate even
+    if the poll interval drifts. The ``rcvd_reset`` / ``append_reset`` flags
+    mark the sample lines whose counters dropped between samples: monotonic
+    counters only decrease on a reset (or a label set disappearing), so a
+    negative delta is never a legitimate negative rate.
+    """
+    if prev is None or prev_t is None:
+        return {
+            "msg_s": None, "rows_s": None, "bytes_s": None, "errors_s": None,
+            "rows_rcvd_s": None, "bytes_rcvd_s": None,
+            "rcvd_reset": False, "append_reset": False,
+        }
+    dt = now - prev_t
+    if dt <= 0:
+        dt = 0.0
+    div = (lambda d: d / dt) if dt > 0 else (lambda d: 0.0)
+
+    def rate(name: str) -> float | None:
+        d = cur[name] - prev[name]
+        return None if d < 0 else div(d)
+
+    msg_s = rate("received")
+    rows_rcvd_s = rate("rows_received")
+    bytes_rcvd_s = rate("bytes_received")
+    rows_s = rate("rows")
+    bytes_s = rate("bytes")
+    errors_s = rate("errors")
+    return {
+        "msg_s": msg_s,
+        "rows_s": rows_s,
+        "bytes_s": bytes_s,
+        "errors_s": errors_s,
+        "rows_rcvd_s": rows_rcvd_s,
+        "bytes_rcvd_s": bytes_rcvd_s,
+        "rcvd_reset": msg_s is None or rows_rcvd_s is None or bytes_rcvd_s is None,
+        "append_reset": rows_s is None or bytes_s is None or errors_s is None,
+    }
+
+
+def _print_header() -> None:
+    # Paired-row layout (vmstat/iostat idiom): each sample prints two lines,
+    # ``rcvd (nats)`` and ``append (infino)``, sharing the same columns so the
+    # NATS-dequeue rate and the Infino-append rate can be compared 1:1.
+    print(
+        f"{'TIME':>8}  {'RATE':<14}  {'MSG/S':>9}  {'ROW/S':>9}  "
+        f"{'BYTE/S':>8}  {'ERR/S':>7}  {'PENDING':>8}  {'BACKLOG':>10}"
+    )
+    print(
+        f"{'-' * 8}  {'-' * 14}  {'-' * 9}  {'-' * 9}  "
+        f"{'-' * 8}  {'-' * 7}  {'-' * 8}  {'-' * 10}"
+    )
+
+
+def _print_row(now: float, cur: dict, prev: dict | None, prev_t: float | None) -> None:
+    ts = datetime.fromtimestamp(now).strftime("%H:%M:%S")
+    r = _rates(cur, prev, now, prev_t)
+
+    def rate_cell(value: float | None, reset: bool) -> str:
+        return "reset" if reset else _fmt_rate(value)
+
+    def bytes_cell(value: float | None, reset: bool) -> str:
+        return "reset" if reset else _fmt_bytes(value)
+
+    # rcvd (nats): messages + rows + bytes decoded off the wire, plus the
+    # NATS-side pending gauge. The rows/bytes here are the rows the daemon
+    # pulled off JetStream (before batching); the append row below shows the
+    # rows durably written to Infino, so the two lines compare 1:1. On a
+    # counter reset the rate columns are replaced by a ``reset`` marker
+    # (gauges are unaffected and still shown).
+    print(
+        f"{ts:>8}  {'rcvd (nats)':<14}  {rate_cell(r['msg_s'], r['rcvd_reset']):>9}  "
+        f"{rate_cell(r['rows_rcvd_s'], r['rcvd_reset']):>9}  "
+        f"{bytes_cell(r['bytes_rcvd_s'], r['rcvd_reset']):>8}  "
+        f"{'':>7}  {int(cur['pending']):>8}  {_fmt_rate(cur['backlog']):>10}"
+    )
+    # append (infino): rows/bytes durably written + Infino error rate.
+    print(
+        f"{ts:>8}  {'append (infino)':<14}  {'':>9}  "
+        f"{rate_cell(r['rows_s'], r['append_reset']):>9}  "
+        f"{bytes_cell(r['bytes_s'], r['append_reset']):>8}  "
+        f"{rate_cell(r['errors_s'], r['append_reset']):>7}  {'':>8}  {'':>10}"
+    )
+
+
+def run(url: str, interval: float, count: int | None) -> int:
+    """Poll /metrics and print a row per sample. Returns a process exit code."""
+    _print_header()
+    prev: dict | None = None
+    prev_t: float | None = None
+    samples = 0
+    try:
+        while True:
+            now = time.monotonic()
+            try:
+                cur = _read(url)
+            except Exception as e:
+                # Surface fetch errors inline (daemon down, port wrong) but keep
+                # the loop alive so a transient blip doesn't kill the monitor.
+                print(
+                    f"{datetime.fromtimestamp(time.time()).strftime('%H:%M:%S'):>8}  "
+                    f"ERROR: {e}",
+                    file=sys.stderr,
+                )
+                time.sleep(interval)
+                continue
+            _print_row(now, cur, prev, prev_t)
+            sys.stdout.flush()
+            prev = cur
+            prev_t = now
+            samples += 1
+            if count is not None and samples >= count:
+                break
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        print("\nstopped.")
+        return 0
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="infino-otel-stat",
+        description="Realtime vmstat-style monitor for the infino-otel daemon.",
+    )
+    parser.add_argument(
+        "--interval", "-n",
+        type=float,
+        default=DEFAULT_INTERVAL,
+        help=f"seconds between samples (default {DEFAULT_INTERVAL:.0f}, min {MIN_INTERVAL:.0f})",
+    )
+    parser.add_argument(
+        "--url",
+        default=DEFAULT_URL,
+        help=f"daemon /metrics URL (default {DEFAULT_URL})",
+    )
+    parser.add_argument(
+        "--count",
+        type=int,
+        default=None,
+        help="stop after this many samples (default: run until Ctrl-C)",
+    )
+    args = parser.parse_args(argv)
+
+    interval = args.interval
+    if interval < MIN_INTERVAL:
+        interval = MIN_INTERVAL
+    if args.count is not None and args.count < 1:
+        parser.error("--count must be >= 1")
+
+    return run(args.url, interval, args.count)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

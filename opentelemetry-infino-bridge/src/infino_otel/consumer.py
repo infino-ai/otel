@@ -1,0 +1,1017 @@
+"""NATS JetStream consumer: the per-signal ingest pipeline.
+
+One :class:`SignalConsumer` per signal. It:
+
+1. Binds a durable **pull** consumer on the signal's JetStream subject.
+2. Fetches messages in bounded chunks (``fetch_batch_size`` per ``fetch()``
+   call), then decodes OTLP/Protobuf and transforms to rows for **all
+   messages in the chunk in parallel** — grouped into ``transcode_batch``
+   calls so the event loop issues one executor round-trip per group
+   instead of one per message (see "Processing model" below).
+3. Feeds the decoded rows to a :class:`~infino_otel.batcher.Batcher`, in
+   message order.
+4. On batch flush, appends the rows to the :class:`~infino_otel.sink.InfinoSink`
+   (serially, on a dedicated single-thread append executor, independent of
+   the event loop), then acks the messages that produced the batch in paced
+   sub-batches (see "Ack pacing" below) — **only after the append is durable**.
+
+Delivery is at-least-once: a message is acked only after its rows are durably
+appended. A crash between append and ack causes redelivery (and a possible
+duplicate row, which Infino does not deduplicate — an accepted v1 edge case).
+
+**Pull consumption (why not push).** With a *push* consumer the server
+streams messages into the client's receive buffer as fast as it likes; under
+a deep backlog the server re-pushes the full un-acked window on (re)connect,
+the buffer overfills, NATS declares us a slow consumer and drops us, and the
+un-acked burst redelivers into an already-full buffer — a drop/reconnect
+storm that livelocks the drain no matter how the pending limits are tuned.
+
+A *pull* consumer inverts control: the server sends nothing until we ask. We
+fetch in bounded chunks and size the durable's in-flight window
+(``max_ack_pending``, reconciled on every bind) to one fetch chunk plus one
+ack chunk. The in-flight (fetched, not-yet-acked) window is therefore bounded
+by that window rather than by the server's push rate, so the receive buffer
+can never overfill and the slow-consumer condition is impossible — a deep
+backlog drains smoothly, at append rate.
+
+Chunks are bounded in *both* messages (``FETCH_BATCH_SIZE``) and bytes
+(``FETCH_MAX_BYTES``). The message count alone does not cap delivery size:
+a fetch of 256 messages at ~1 MiB each authorizes 256 MiB of delivery, far
+past NATS' 64 MiB per-connection MaxPending — a *byte* limit shared by
+every consumer on the client connection. The server declares a slow consumer
+and drops the connection once pending bytes exceed it, which under a backlog
+of large messages turns the drain into a drop/reconnect storm. The per-fetch
+message count is therefore adapted from a running estimate of message size
+so each chunk stays within ``FETCH_MAX_BYTES`` (see ``_fetch_batch_for``).
+
+**Ack pacing (drain protection).** A flushed batch is appended in
+sub-batches of at most ``ack_chunk_rows`` rows, acking each sub-batch as soon
+as it is durable. Acks then keep pace with the append rate rather than
+arriving all at once at the end of the batch, so the server-side un-acked
+window (capped at ``max_ack_pending = fetch_batch_size + ack_chunk_rows``)
+stays small and the backlog drains in step with the append rate.
+
+**Processing model (overlap, with a 1-deep WIP bound).**
+Decode+transform and the Infino append run on the consumer's
+:class:`~infino_otel.backend.Backend` (in-process worker threads, or the
+daemon's forked worker processes — see ``backend.py``), so neither the
+CPU-bound row building nor the Infino write blocks the event loop, which
+owns the NATS pull, acks, and reconnection. The chunk's rows are fed to the
+batcher in message order, so the ack/row lockstep the batcher relies on is
+preserved.
+
+Flushed batches flow through a **serial xmit chain**: at most one batch is
+being appended (in-flight) plus at most one more queued behind it
+(1-deep FIFO). The consume loop fetches and transcodes the *next* chunk
+while the in-flight batch appends — the overlap that removes the old
+fetch/append sawtooth — but a feed gate after each
+:meth:`~infino_otel.batcher.Batcher.add` call halts the loop the moment the
+chain is full (in-flight + queued), and a top-of-loop gate blocks new
+fetches the same way. Per-signal client-side WIP is therefore bounded to
+one fetch chunk (≤ ``fetch_max_bytes``) plus at most two flushed batches
+(≤ 2 × ``batch_max_bytes``) plus the batcher's in-progress buffer (≤
+``batch_max_bytes``) — a constant independent of backlog depth. The serial
+chain also makes out-of-order appends impossible: batches append in
+dispatch order, sub-batches in batch order. NATS JetStream remains the only
+*unbounded* queue; client-side buffering cannot grow past the constant
+above.
+
+**Stream retention (WorkQueue).** ``otel-stream`` uses WorkQueue retention:
+the server deletes a message once it is acked (ack + delete are one
+server-side operation). The stream therefore self-bounds to the un-processed
+backlog, and a recreated durable consumer can never re-read acked data — the
+failure mode of the old Limits retention, where acked messages accumulated
+forever and a stale-durable recreation re-ingested the whole backlog as
+duplicate rows. A crash between append and ack is recovered by the server
+redelivering the un-acked message after ``ack_wait`` (default 30 s) to the
+same durable consumer.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from typing import Callable
+
+import nats
+import nats.errors
+import nats.js.api
+import pyarrow as pa
+
+from .backend import (
+    Backend,
+    InProcessBackend,
+    TranscodeTimeout,
+    WorkerDiedError,
+)
+from .batcher import Batcher, Batch
+from .sink import InfinoSink
+
+logger = logging.getLogger(__name__)
+
+# Signal → NATS subject (matches the OTel NATS exporter defaults).
+SUBJECT_BY_SIGNAL = {
+    "logs": "otel_logs",
+    "metrics": "otel_metrics",
+    "traces": "otel_spans",
+}
+
+# Durable consumer name per signal (one durable consumer per subject).
+DURABLE_BY_SIGNAL = {
+    "logs": "infino-otel-logs",
+    "metrics": "infino-otel-metrics",
+    "traces": "infino-otel-traces",
+}
+
+# Stream that captures all three signal subjects.
+STREAM_NAME = "otel-stream"
+
+
+class SignalConsumer:
+    """Ingest one signal from NATS JetStream into an Infino table."""
+
+    def __init__(
+        self,
+        *,
+        signal: str,
+        nc: nats.aio.client.Client,
+        sink: InfinoSink | None = None,
+        backend: Backend | None = None,
+        subject: str | None = None,
+        durable: str | None = None,
+        stream: str = STREAM_NAME,
+        fetch_batch_size: int = 256,
+        fetch_timeout_s: float = 1.0,
+        fetch_max_bytes: int = 8 * 1024 * 1024,
+        batch_max_rows: int = 10_000,
+        batch_max_bytes: int = 32 * 1024 * 1024,
+        ack_chunk_rows: int = 50,
+        transcode_chunk_size: int = 32,
+        batch_idle_timeout_s: float = 1.0,
+        poll_interval_s: float = 0.1,
+        backlog_refresh_s: float = 1.0,
+        on_batch: Callable[[Batch], None] | None = None,
+    ) -> None:
+        self.signal = signal
+        self._on_batch_hook = on_batch
+        self._nc = nc
+        # Decode/transform + append go through the backend. When only a sink
+        # is given (tests, single-process use) the consumer builds and owns
+        # an in-process backend for it; a shared backend (the daemon's
+        # multiprocess backend) is closed by its owner, not by us.
+        if backend is None:
+            if sink is None:
+                raise ValueError("one of sink= or backend= is required")
+            self._backend = InProcessBackend({signal: sink})
+            self._owns_backend = True
+        else:
+            self._backend = backend
+            self._owns_backend = False
+        self._subject = subject or SUBJECT_BY_SIGNAL[signal]
+        self._durable = durable or DURABLE_BY_SIGNAL[signal]
+        self._stream = stream
+        # Pull consumption: messages requested per fetch() call, and the bound
+        # on the in-flight (fetched, not-yet-acked) window. See the module
+        # docstring ("Pull consumption").
+        self._fetch_batch_size = fetch_batch_size
+        # Byte bound on each fetch chunk: the per-fetch message count is
+        # clamped so a chunk's delivery stays under this (see
+        # _fetch_batch_for and the module docstring, "Pull consumption").
+        self._fetch_max_bytes = fetch_max_bytes
+        # EMA of observed message size (bytes), used to adapt the per-fetch
+        # message count to the byte bound. Starts at 1 MiB — a conservative
+        # upper bound for the OTLP payloads this daemon sees — so the first
+        # chunks are small and safe for unknown sizes; the estimate decays
+        # toward the true size as messages arrive, and the batch count grows
+        # back toward fetch_batch_size for small messages.
+        self._est_msg_bytes: float = 1 * 1024 * 1024
+        # Drain pacing: the batch is appended in sub-batches of at most this
+        # many rows, acking each sub-batch as soon as it is durable, so the
+        # un-acked window drains in step with the append rate. See the module
+        # docstring ("Ack pacing").
+        self._ack_chunk_rows = ack_chunk_rows
+        # Messages grouped per backend.transcode_batch call: keeps the
+        # event loop's dispatch cost O(groups) instead of O(messages) —
+        # per-message dispatch was the serial intake limit (2026-09
+        # profile). 32 ≈ one fetch chunk (256) in 8 round-trips.
+        self._transcode_chunk_size = transcode_chunk_size
+        self._poll_interval_s = poll_interval_s
+        # Backlog gauges are refreshed from the server at most this often:
+        # each refresh is a JetStream consumer_info API request, and the poll
+        # loop ticks far more often than an operator needs a fresh backlog
+        # number (its 0.1 s cadence is for the batcher idle trigger).
+        self._backlog_refresh_s = backlog_refresh_s
+        self._last_backlog_ts = 0.0
+
+        # Stats surfaced via Prometheus in package 5.
+        self.messages_received = 0
+        self.messages_acked = 0
+        self.decode_errors = 0
+        # Rows/bytes decoded off the wire (before batching). Compared 1:1
+        # against rows_appended/bytes_appended to spot rows dropped between
+        # NATS-dequeue and durable Infino write.
+        self.rows_received = 0
+        self.bytes_received = 0
+        self._pending_messages = 0  # gauge: un-acked messages in flight
+
+        # The batcher is synchronous (called from add() / poll_idle()), so it
+        # cannot await the async append. on_flush is therefore a sync
+        # dispatcher that schedules _on_batch on the running event loop.
+        self._batcher = Batcher(
+            max_rows=batch_max_rows,
+            max_bytes=batch_max_bytes,
+            idle_timeout_s=batch_idle_timeout_s,
+            on_flush=self._dispatch_flush,
+        )
+        self._sub = None  # PullSubscription, once bound
+        # Messages fetched but not yet handed to the batcher (set by the
+        # consume loop between fetch() and the parallel decode step; the
+        # poll loop
+        # reads it to clamp the ack_pending gauge — see _update_backlog).
+        self._fetch_inflight = 0
+        self._stopped = asyncio.Event()
+        # fetch() timeout: bounds how long a fetch blocks for a full chunk.
+        # When it expires, fetch() returns the partial chunk already
+        # collected, or raises nats.errors.TimeoutError if nothing arrived
+        # (the consume loop treats that as "empty for now" and re-fetches),
+        # so this only caps the wait when the stream is idle.
+        self._fetch_timeout_s = fetch_timeout_s
+        # Set by the NATS disconnected_cb (see main.py) when the connection
+        # drops. The poll loop notices it and re-binds, because a dropped
+        # connection leaves the consume loop blocked in fetch() (the client
+        # neither raises nor ends the fetch promptly), so the loop alone
+        # can't detect the drop.
+        self._disconnected = asyncio.Event()
+        # Set while the poll loop is mid-reconnect (see _reconnect); the
+        # consume loop checks self._sub is None and waits instead of racing
+        # _reconnect over the subscription.
+        self._reconnecting = False
+        # Serial xmit chain (see module docstring, "Processing model"): at
+        # most one batch in-flight (appending) plus a 1-deep FIFO slot for
+        # the next. The feed/top-of-loop gates pause the consume loop while
+        # both are occupied, bounding per-signal WIP to a constant.
+        self._xmit_inflight: asyncio.Task | None = None
+        self._xmit_queued: Batch | None = None
+        # Set whenever the chain shrinks (in _on_xmit_done); the gates wait
+        # on it. No lost-wakeup window: the _xmit_full() check and the
+        # clear() in _wait_xmit_slot happen with no await between, and the
+        # wait loop re-checks the condition (guards spurious wakes).
+        self._xmit_slot_free = asyncio.Event()
+        # Messages of the current batch still awaiting a durable append
+        # (subset of the un-acked window; cleared as chunks are acked).
+        self._unacked_msgs: list = []
+        self._unacked_count = 0
+        # Backlog observability: refreshed from the server by the poll loop
+        # (see _update_backlog). num_pending = messages still in the stream
+        # awaiting delivery to this consumer (the upstream backlog, which the
+        # daemon can only see by asking); num_ack_pending = fetched but not
+        # yet acked (should track the in-flight window, bounded by
+        # fetch_batch_size).
+        self._num_pending: int | None = None
+        self._num_ack_pending: int | None = None
+
+    # ------------------------------------------------------------------
+    # Lifecycle
+    # ------------------------------------------------------------------
+
+    async def start(self) -> None:
+        """Bind the initial pull subscription and start the consume + poll
+        loops.
+
+        The subscription is bound here (before the consume loop starts) so
+        that ``self._sub`` is live when the loop fetches from it. Reconnection
+        is handled separately by :meth:`_reconnect` (driven by the poll loop),
+        which owns all subsequent bind/unbind calls.
+        """
+        logger.info(
+            "consumer[%s] will bind pull subscription to %s (durable=%s, fetch_batch=%d)",
+            self.signal, self._subject, self._durable, self._fetch_batch_size,
+        )
+        await self._subscribe()
+        # Start the consume loop (drains self._sub) and the idle-poll loop.
+        self._task = asyncio.create_task(self._run(), name=f"consume-{self.signal}")
+        self._poll_task = asyncio.create_task(
+            self._poll_loop(), name=f"poll-{self.signal}"
+        )
+
+    async def stop(self) -> None:
+        """Stop consuming, flush pending rows, and unbind.
+
+        The consume loop is cancelled (not just signalled) so that a blocked
+        ``fetch()`` cannot hang shutdown; the batcher is then force-flushed so
+        buffered rows are appended.
+        """
+        self._stopped.set()
+        for attr in ("_task", "_poll_task"):
+            task = getattr(self, attr, None)
+            if task is not None and not task.done():
+                task.cancel()
+        for attr in ("_task", "_poll_task"):
+            task = getattr(self, attr, None)
+            if task is not None:
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+        # Drain the xmit chain (in-flight + queued batches) before
+        # force-flushing, so the shutdown flush doesn't race a concurrent
+        # append (which would duplicate the batch's rows).
+        await self._drain_xmit()
+        # Flush any rows still buffered so we don't lose them on shutdown.
+        # This dispatches a new batch into the (now empty) chain; drain it
+        # too so the rows are durably written before stop() returns.
+        self._batcher.flush_if_nonempty()
+        await self._drain_xmit()
+        # All appends are now durable (every flush task drained above), so
+        # the backend holds no in-flight work and closing is immediate.
+        # A shared backend (the daemon's multiprocess backend) is closed by
+        # its owner (main) after all consumers have stopped.
+        if self._owns_backend:
+            await self._backend.close()
+        # Ack anything still un-acked (e.g. rows whose append failed and was
+        # logged; the message is redeliverable either way, but acking avoids
+        # a stuck window on the durable consumer). Best-effort.
+        for msg in self._unacked_msgs:
+            try:
+                await msg.ack()
+            except Exception:
+                logger.debug(
+                    "consumer[%s] final ack failed during stop", self.signal, exc_info=True
+                )
+        self._unacked_msgs = []
+        self._unacked_count = 0
+        # Unsubscribe best-effort: destroys the pull inbox so no further
+        # fetch responses can arrive. The durable consumer persists on the
+        # server side and resumes where it left off on the next start.
+        if self._sub is not None:
+            try:
+                await self._sub.unsubscribe()
+            except Exception:
+                logger.debug(
+                    "consumer[%s] unsubscribe failed during stop", self.signal, exc_info=True
+                )
+            self._sub = None
+
+    # ------------------------------------------------------------------
+    # Pull subscription + consume loop
+    # ------------------------------------------------------------------
+
+    async def _subscribe(self) -> None:
+        """Bind (or re-bind) the durable pull subscription.
+
+        Called at start and after any transient connection drop. The durable
+        consumer is keyed by name, so re-binding resumes from where the server
+        left off (un-acked messages are redelivered on the next fetch).
+
+        The consumer is configured with ``max_ack_pending =
+        fetch_batch_size + ack_chunk_rows``: this is the in-flight window
+        bound the design relies on (the client fetches at most one chunk at a
+        time; the window additionally covers the ack round-trip for the
+        current sub-batch — see module docstring, "Ack pacing").
+
+        For a pre-existing *pull* durable, ``pull_subscribe`` binds to the
+        server-side config and ignores ours, so if the durable's
+        ``max_ack_pending`` differs from the desired value (created by an
+        older version or with different parameters) we delete it and let
+        ``pull_subscribe`` recreate it; in-flight un-acked messages are
+        redelivered once (at-least-once, an accepted v1 edge case).
+
+        Migration: a pre-existing durable with a ``deliver_subject`` is a
+        *push* consumer (created by an older version). NATS cannot convert
+        push→pull, so we delete it and let pull_subscribe recreate it as a
+        pull consumer. The stream still holds the un-acked messages, which
+        are redelivered on the fresh consumer (at-least-once).
+
+        A *recreated* durable starts at the stream beginning — the server
+        default, and the only policy allowed on a WorkQueue stream (the
+        server rejects anything else: "consumer must be deliver all on
+        workqueue stream", error 10101). This is safe precisely because
+        acked data has already been deleted from the stream: the only
+        messages a fresh consumer can see are the un-acked in-flight
+        remainder of a prior incarnation, and redelivering them is exactly
+        the at-least-once recovery we want.
+        """
+        js = self._nc.jetstream()
+        jsm = self._nc.jsm()
+        existing = None
+        try:
+            existing = (await jsm.consumer_info(self._stream, self._durable)).config
+        except Exception:
+            pass  # no durable yet
+        desired_max_ack_pending = self._fetch_batch_size + self._ack_chunk_rows
+        if existing is not None and existing.deliver_subject is not None:
+            logger.warning(
+                "consumer[%s] durable %r is a push consumer; deleting it so "
+                "pull_subscribe can recreate it as a pull consumer (un-acked "
+                "messages will be redelivered)", self.signal, self._durable,
+            )
+            try:
+                await jsm.delete_consumer(self._stream, self._durable)
+            except Exception:
+                logger.debug(
+                    "consumer[%s] delete_consumer failed", self.signal, exc_info=True
+                )
+        elif (
+            existing is not None
+            and existing.max_ack_pending != desired_max_ack_pending
+        ):
+            # A stale in-flight window would silently void the backpressure
+            # bound: the server would allow far more un-acked messages than
+            # we assume, and a deep backlog could overfill the pipeline.
+            logger.warning(
+                "consumer[%s] durable %r has max_ack_pending=%d, expected %d; "
+                "recreating it (in-flight un-acked messages will be "
+                "redelivered once)",
+                self.signal, self._durable, existing.max_ack_pending,
+                desired_max_ack_pending,
+            )
+            try:
+                await jsm.delete_consumer(self._stream, self._durable)
+            except Exception:
+                logger.debug(
+                    "consumer[%s] delete_consumer failed", self.signal, exc_info=True
+                )
+        config = nats.js.api.ConsumerConfig(
+            durable_name=self._durable,
+            filter_subject=self._subject,
+            max_ack_pending=desired_max_ack_pending,
+        )
+        # For a first-run (no durable) this creates the consumer with our
+        # config; for an existing pull durable it binds to the server config.
+        self._sub = await js.pull_subscribe(
+            self._subject,
+            durable=self._durable,
+            stream=self._stream,
+            config=config,
+        )
+        logger.info(
+            "consumer[%s] bound pull subscription to %s (durable=%s, fetch_batch=%d, max_ack_pending=%d)",
+            self.signal, self._subject, self._durable, self._fetch_batch_size,
+            self._fetch_batch_size + self._ack_chunk_rows,
+        )
+
+    def _fetch_batch_for(self) -> int:
+        """Per-fetch message count, clamped by both the message and byte bounds.
+
+        A fetch authorizes the server to deliver up to the requested number
+        of messages, so the chunk's delivery size is count × (actual message
+        size). The message-count bound alone does not cap bytes: at ~1 MiB
+        per message, the default 256 is 256 MiB of delivery, which overflows
+        NATS' 64 MiB per-connection MaxPending (shared by every consumer on
+        this client connection) and triggers a slow-consumer drop. Clamping
+        the count to fetch_max_bytes ÷ the running size estimate keeps the
+        in-flight window bounded in bytes as well as in messages.
+
+        A single message larger than the byte bound still gets a batch of 1
+        (a message cannot be split) — the only case the bound cannot honour.
+        """
+        est = max(1, int(self._est_msg_bytes))
+        return max(1, min(self._fetch_batch_size, self._fetch_max_bytes // est))
+
+    async def _run(self) -> None:
+        """Consume loop: fetch messages in bounded chunks and feed the batcher.
+
+        Each iteration fetches a chunk sized by :meth:`_fetch_batch_for` —
+        ``fetch_batch_size`` messages, further clamped by ``fetch_max_bytes``
+        via the running size estimate. While a batch's rows are being
+        appended (in a flush task) no further fetch is issued, so the
+        in-flight (fetched, not-yet-acked) window stays bounded by one fetch
+        chunk — the structural protection against the receive-buffer overfill
+        that livelocks a push consumer under a deep backlog (see module
+        docstring, "Pull consumption").
+
+        When a fetch's timeout expires, nats-py's ``fetch()`` returns the
+        partial chunk already collected — if any — and raises
+        ``nats.errors.TimeoutError`` when nothing arrived: the idle case,
+        which we loop past and re-fetch. A trickle of small messages still
+        drains, because each fetch returns what it got and the idle trigger
+        flushes.
+
+        Any other exception (a dropped connection, a client error) exits the
+        loop after logging; the poll loop re-binds and re-spawns a fresh one
+        (via the client's disconnected_cb on a real drop, or by detecting the
+        dead task on anything else — a spurious exit must not stop the
+        signal silently).
+
+        Cancellation (shutdown) is re-raised so stop() unwinds.
+        """
+        try:
+            while not self._stopped.is_set():
+                sub = self._sub
+                if sub is None:
+                    # _reconnect is tearing down / re-binding; wait for it to
+                    # install a fresh sub (or for shutdown) before fetching.
+                    await self._sleep_or_stop(0.05)
+                    continue
+                # Don't fetch ahead of the writer: while the xmit chain is
+                # full (in-flight + queued) wait for it to shrink. Fetching
+                # the *next* chunk only happens once the chain has room
+                # again, so client-side WIP stays bounded (see module
+                # docstring, "Processing model").
+                if self._xmit_full():
+                    await self._wait_xmit_slot()
+                    continue
+                try:
+                    msgs = await sub.fetch(
+                        self._fetch_batch_for(),
+                        timeout=self._fetch_timeout_s,
+                    )
+                except asyncio.TimeoutError:
+                    # Idle window: nothing arrived before the timeout, so
+                    # fetch() raised instead of returning. nats-py raises
+                    # its own TimeoutError subclass for the next_msg path,
+                    # and a bare asyncio.TimeoutError from the fetch
+                    # deadline checks; both mean "nothing more right now".
+                    # A dropped connection raises ConnectionClosedError,
+                    # never a TimeoutError, so this never masks a real
+                    # failure. Loop and re-fetch.
+                    continue
+                self._fetch_inflight = len(msgs)
+                if msgs:
+                    # Adapt the size estimate toward the observed chunk so
+                    # the next fetch request is byte-accurate for this
+                    # workload: equal-weight EMA, floored at 128 bytes.
+                    avg = sum(len(m.data) for m in msgs) / len(msgs)
+                    self._est_msg_bytes = max(
+                        0.5 * self._est_msg_bytes + 0.5 * avg, 128
+                    )
+                try:
+                    # Decode+transform the whole chunk in parallel: msgs are
+                    # grouped into transcode_batch calls of
+                    # _transcode_chunk_size, so the event loop issues one
+                    # executor round-trip per group instead of one per
+                    # message (per-message dispatch was the serial intake
+                    # limit — 2026-09 profile). Outcomes stay indexed to
+                    # msgs (each: a RecordBatch or the raised exception),
+                    # so the bookkeeping below runs in message order — the
+                    # batcher's ack/row lockstep depends on it.
+                    groups = [
+                        msgs[i : i + self._transcode_chunk_size]
+                        for i in range(0, len(msgs), self._transcode_chunk_size)
+                    ]
+                    group_outcomes = await asyncio.gather(
+                        *(self._backend.transcode_batch(
+                            self.signal, [m.data for m in group]
+                        ) for group in groups),
+                        return_exceptions=True,
+                    )
+                    outcomes: list = []
+                    for group_outcome in group_outcomes:
+                        if isinstance(group_outcome, BaseException):
+                            # The batch call itself failed (worker
+                            # infrastructure, not per-message data): leave
+                            # every fetched message un-acked for
+                            # redelivery and exit; the backend is fatal or
+                            # wedged and main is shutting down.
+                            logger.error(
+                                "consumer[%s] backend transcode batch failure: %s; "
+                                "leaving fetched messages un-acked for redelivery",
+                                self.signal, group_outcome,
+                            )
+                            return
+                        outcomes.extend(group_outcome)
+                    for msg, outcome in zip(msgs, outcomes):
+                        if self._stopped.is_set():
+                            break
+                        self.messages_received += 1
+                        self._pending_messages += 1
+                        if isinstance(outcome, BaseException):
+                            if isinstance(outcome, (WorkerDiedError, TranscodeTimeout)):
+                                # Infrastructure failure, not bad data:
+                                # leave the message un-acked (JetStream
+                                # redelivers it) and exit the loop. The
+                                # backend is fatal or wedged and main is
+                                # (or is about to be) shutting down.
+                                logger.error(
+                                    "consumer[%s] backend transcode failure: %s; "
+                                    "leaving fetched messages un-acked for redelivery",
+                                    self.signal, outcome,
+                                )
+                                return
+                            # Undecodable message: count it, ack it (so we
+                            # don't loop on a poison message), and move on.
+                            # Data loss here is a decode bug, not an Infino
+                            # failure — surfacing it via the metric is the
+                            # actionable signal.
+                            self.decode_errors += 1
+                            logger.warning(
+                                "consumer[%s] decode error: %s", self.signal, outcome
+                            )
+                            await msg.ack()
+                            self._pending_messages -= 1
+                            self.messages_acked += 1
+                            continue
+                        rb = outcome
+                        # Exact Arrow accounting: the bytes decoded off the
+                        # wire equal what the sink reports appended.
+                        self.rows_received += rb.num_rows
+                        self.bytes_received += rb.nbytes
+                        if rb.num_rows:
+                            # Track this message as un-acked until its rows
+                            # are durably appended (the batcher flush acks it
+                            # in sub-batches; see _on_batch / _ack_messages).
+                            self._unacked_msgs.append(msg)
+                            self._unacked_count += 1
+                            self._batcher.add(msg, rb)
+                            # Feed gate: add() may have synchronously
+                            # flushed a batch into the xmit chain. If the
+                            # chain is now full (in-flight + queued), pause
+                            # until it shrinks so the queue slot can never
+                            # grow past 1 (see module docstring, "Processing
+                            # model"). This is what bounds the chain queue:
+                            # gating fetch alone would leave one whole
+                            # transcode chunk's worth of flushes queued.
+                            if self._xmit_full():
+                                await self._wait_xmit_slot()
+                        else:
+                            # Decoded but produced no rows (e.g. empty
+                            # payload); ack now.
+                            await msg.ack()
+                            self._pending_messages -= 1
+                            self.messages_acked += 1
+                finally:
+                    self._fetch_inflight = 0
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # Connection drop or client error: the poll loop (via the
+            # client's disconnected_cb) will re-bind and re-spawn this loop.
+            logger.warning(
+                "consumer[%s] consume loop exited; awaiting reconnect", self.signal,
+                exc_info=True,
+            )
+
+    def mark_disconnected(self) -> None:
+        """Flag that the NATS connection dropped (called from the client's
+        disconnected_cb). The poll loop reacts by re-binding the pull
+        subscription and re-spawning the consume loop.
+
+        Safe to call from the client's callback context: it only sets an
+        event.
+        """
+        self._disconnected.set()
+
+    async def _poll_loop(self) -> None:
+        """Periodically check the batcher's idle trigger, reconnect, and
+        refresh the backlog gauges.
+
+        The consume loop is blocked in ``fetch()`` waiting for messages, so
+        these things must be checked from this separate task:
+
+        - the idle timeout (essential for the many-small-messages case),
+        - a dropped NATS connection. On a drop the client neither raises nor
+          ends the fetch immediately, so we detect the drop here (via the
+          ``disconnected`` flag set by the client's disconnected_cb) and
+          re-bind, which cancels the stale consume loop and starts a fresh
+          one, and
+        - a consume loop that exited on an unexpected error (it logs the
+          traceback in _run); we re-bind and respawn it the same way, so a
+          spurious exit cannot stop this signal's ingestion silently.
+
+        It also refreshes the server-side backlog gauges (``num_pending`` /
+        ``num_ack_pending``) for the operator: with pull consumption the
+        daemon only sees what it fetches, so the upstream backlog is only
+        visible by asking the server.
+        """
+        while not self._stopped.is_set():
+            try:
+                await asyncio.wait_for(self._stopped.wait(), timeout=self._poll_interval_s)
+            except asyncio.TimeoutError:
+                pass
+            if self._stopped.is_set():
+                break
+            self._batcher.poll_idle()
+            # Re-bind + respawn the consume loop when (a) the NATS connection
+            # dropped (client's disconnected_cb → mark_disconnected), or
+            # (b) the consume loop exited on an unexpected error (it logged
+            # the traceback in _run). Without (b), a spurious loop exit
+            # would stop this signal's ingestion silently until process
+            # restart.
+            task = getattr(self, "_task", None)
+            loop_alive = task is None or not task.done()
+            if self._disconnected.is_set() or (
+                not loop_alive and not self._stopped.is_set()
+            ):
+                await self._reconnect()
+            await self._update_backlog()
+
+    async def _reconnect(self) -> None:
+        """Tear down the stale consume loop + subscription and start fresh.
+
+        Called from the poll loop when the connection drops. Cancelling the
+        consume task interrupts its blocked ``fetch()``; a fresh task then
+        re-binds (the durable consumer resumes from where the server left
+        off). Retries with backoff until the client is reconnected and the
+        bind succeeds.
+        """
+        self._disconnected.clear()
+        self._reconnecting = True
+        backoff = 1.0
+        try:
+            while not self._stopped.is_set():
+                # Cancel the stale consume loop (interrupts its blocked fetch)
+                # and wait for it to exit, so it can't re-enter and race us.
+                task = getattr(self, "_task", None)
+                if task is not None and not task.done():
+                    task.cancel()
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        pass
+                    except Exception:
+                        logger.debug(
+                            "consumer[%s] stale consume loop raised during reconnect",
+                            self.signal, exc_info=True,
+                        )
+                # Unsubscribe the current sub (destroys the pull inbox) so the
+                # fresh bind gets a clean inbox. Best-effort; a dropped
+                # connection has no live sub to unsubscribe.
+                stale_sub = self._sub
+                self._sub = None
+                if stale_sub is not None:
+                    try:
+                        await stale_sub.unsubscribe()
+                    except Exception:
+                        logger.debug(
+                            "consumer[%s] stale unsubscribe failed during reconnect",
+                            self.signal, exc_info=True,
+                        )
+                # Re-bind; if the client isn't reconnected yet this raises,
+                # which we back off on.
+                try:
+                    await self._subscribe()
+                    logger.info(
+                        "consumer[%s] re-bound; consume loop restarted",
+                        self.signal,
+                    )
+                    # Spawn a fresh consume loop that fetches from the new sub.
+                    self._task = asyncio.create_task(
+                        self._run(), name=f"consume-{self.signal}"
+                    )
+                    return
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    logger.warning(
+                        "consumer[%s] re-bind failed (%s); retrying in %.1fs",
+                        self.signal, type(e).__name__, backoff,
+                    )
+                    await self._sleep_or_stop(backoff)
+                    backoff = min(backoff * 2, 30.0)
+        finally:
+            self._reconnecting = False
+
+    async def _update_backlog(self) -> None:
+        """Refresh the server-side backlog gauges (best-effort).
+
+        At most one consumer_info() API request per ``backlog_refresh_s``:
+        the poll loop ticks far more often than an operator needs a fresh
+        backlog number, so the server round-trip is throttled here (the poll
+        cadence still services the batcher idle trigger). Failures (e.g.
+        mid-reconnect) are ignored: the gauges keep their last value.
+
+        The server's num_ack_pending includes messages the consume loop has
+        fetched but not yet handed to the batcher (up to one fetch chunk,
+        visible for a few milliseconds), which would make the gauge look
+        like the window is unbounded. We clamp it to the true in-flight
+        window: whatever is in the batcher (not yet acked) plus whatever is
+        in the fetch loop, both of which are bounded by the fetch chunk.
+        """
+        now = time.monotonic()
+        if now - self._last_backlog_ts < self._backlog_refresh_s:
+            return
+        self._last_backlog_ts = now
+        try:
+            info = await self._nc.jsm().consumer_info(self._stream, self._durable)
+            self._num_pending = info.num_pending
+            in_flight = self._unacked_count + self._fetch_inflight
+            if self._sub is not None:
+                # The client's subscription buffer also holds fetched-but-
+                # unconsumed messages (a lingering fetch can park a chunk
+                # there), so include it in the in-flight bound.
+                in_flight += self._sub.pending_msgs
+            self._num_ack_pending = min(info.num_ack_pending, in_flight)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+
+    async def _sleep_or_stop(self, seconds: float) -> None:
+        """Sleep up to ``seconds``, waking early on shutdown."""
+        try:
+            await asyncio.wait_for(self._stopped.wait(), timeout=seconds)
+        except asyncio.TimeoutError:
+            pass
+
+    # ------------------------------------------------------------------
+    # Batch flush → append → ack
+    # ------------------------------------------------------------------
+
+    def _dispatch_flush(self, batch: Batch) -> None:
+        """Sync on_flush callback: hand the batch to the serial xmit chain.
+
+        Called from the (synchronous) batcher inside the consume/poll tasks,
+        so a running event loop is always available. Either starts the batch
+        in-flight (chain empty) or parks it in the 1-deep FIFO slot (chain
+        has an in-flight batch). The feed gate in the consume loop keeps the
+        chain from ever filling a second slot, so the assert below is a
+        bug-detector, not a reachable state.
+        """
+        # Notify the metrics hook before the append starts, so the batch-size
+        # histograms capture the batch even if the append fails.
+        if self._on_batch_hook is not None:
+            self._on_batch_hook(batch)
+        if self._xmit_inflight is None:
+            self._start_xmit(batch)
+        else:
+            assert self._xmit_queued is None, "xmit chain exceeded 1-deep FIFO"
+            self._xmit_queued = batch
+
+    def _start_xmit(self, batch: Batch) -> None:
+        """Start ``batch``'s append+ack task as the chain's in-flight batch."""
+        task = asyncio.get_running_loop().create_task(self._on_batch(batch))
+        self._xmit_inflight = task
+        task.add_done_callback(self._on_xmit_done)
+
+    def _on_xmit_done(self, task: asyncio.Task) -> None:
+        """Task done callback: shrink the chain and advance it.
+
+        Runs on the event loop (call_soon after the task finishes).
+        _on_batch catches its own append errors, so a task exception here
+        would be a bug — log it. Then promote the queued batch (if any)
+        and wake any gate waiter.
+        """
+        if not task.cancelled():
+            exc = task.exception()
+            if exc is not None:
+                logger.error(
+                    "consumer[%s] xmit task raised: %s",
+                    self.signal, exc, exc_info=exc,
+                )
+        self._xmit_inflight = None
+        if self._xmit_queued is not None:
+            self._start_xmit(self._xmit_queued)
+            self._xmit_queued = None
+        self._xmit_slot_free.set()
+
+    def _xmit_full(self) -> bool:
+        """True while the chain holds its maximum WIP (in-flight + queued)."""
+        return self._xmit_inflight is not None and self._xmit_queued is not None
+
+    async def _wait_xmit_slot(self) -> None:
+        """Consume-loop backpressure: wait until the chain has room.
+
+        Bails out on shutdown so stop() can cancel the loop. Re-checks the
+        condition after every wake (spurious-wake safe).
+        """
+        while self._xmit_full() and not self._stopped.is_set():
+            self._xmit_slot_free.clear()
+            await self._xmit_slot_free.wait()
+
+    async def _drain_xmit(self) -> None:
+        """Wait until the xmit chain is fully drained (stop path).
+
+        Must NOT be gated on _stopped: stop() sets _stopped before calling
+        us, and the in-flight batch must finish for durability. The in-
+        flight task is never cancelled here; _on_batch swallows append
+        errors, so awaiting it is safe.
+        """
+        while True:
+            task = self._xmit_inflight
+            if task is None:
+                if self._xmit_queued is None:
+                    return
+                # Defensive: queued but nothing in-flight — start it.
+                self._start_xmit(self._xmit_queued)
+                self._xmit_queued = None
+                continue
+            try:
+                await task
+            except asyncio.CancelledError:
+                # Distinguish whose cancellation this is: if the xmit task
+                # itself was cancelled, swallow it and keep draining; if
+                # *we* (stop) were cancelled, the task is not cancelled and
+                # we must propagate.
+                if not task.cancelled():
+                    raise
+            except Exception:
+                logger.debug(
+                    "consumer[%s] xmit task raised during drain", self.signal,
+                    exc_info=True,
+                )
+
+    async def _on_batch(self, batch: Batch) -> None:
+        """Append the batch's rows and ack in paced sub-batches.
+
+        The batch is split into sub-batches of at most ``ack_chunk_rows``
+        rows, keeping each message's rows whole (a single message always
+        fits in its own sub-batch). Each sub-batch is appended (serially per
+        table inside the backend) and its messages are acked *before* the
+        next sub-batch's append is submitted (see module docstring, "Ack
+        pacing"). This keeps the un-acked window bounded by one sub-batch
+        even when a backlog burst delivered the whole batch before the first
+        ack landed — the condition that otherwise livelocks the consumer on
+        a slow-consumer drop.
+        """
+        # Build (record batches, messages) sub-batches of at most
+        # ack_chunk_rows rows, keeping rows and the messages to ack in
+        # lockstep. batch.batches is laid out in message order, so a
+        # sub-batch is a contiguous slice of it.
+        sub_batches: list[tuple[list[pa.RecordBatch], list]] = []
+        cur_batches: list[pa.RecordBatch] = []
+        cur_msgs: list = []
+        cur_rows_n = 0
+        for rb, msg, n in zip(batch.batches, batch.messages, batch.rows_by_message):
+            # Split first if this message's rows would exceed the chunk cap.
+            if cur_batches and cur_rows_n + n > self._ack_chunk_rows:
+                sub_batches.append((cur_batches, cur_msgs))
+                cur_batches, cur_msgs, cur_rows_n = [], [], 0
+            cur_batches.append(rb)
+            cur_msgs.append(msg)
+            cur_rows_n += n
+        if cur_batches:
+            sub_batches.append((cur_batches, cur_msgs))
+
+        # Decrement the batch-level un-acked count once (this method is called
+        # once per batch; _ack_messages is called once per sub-batch and must
+        # NOT touch _unacked_count, or it would be decremented per sub-batch).
+        self._unacked_count -= len(batch.messages)
+        for chunk_batches, chunk_msgs in sub_batches:
+            # Assemble the sub-batch's rows into one Table (one append unit).
+            table = pa.Table.from_batches(chunk_batches)
+            try:
+                await self._backend.append(self.signal, table)
+            except Exception as e:
+                # Append failed: do NOT ack. The messages stay un-acked
+                # so JetStream redelivers them (at-least-once). Log for
+                # the operator; the sink stats' last_error has detail.
+                logger.error(
+                    "consumer[%s] append failed for %d rows; leaving %d msgs un-acked for redelivery: %s",
+                    self.signal, table.num_rows, len(chunk_msgs), e,
+                )
+                return
+            # Ack this sub-batch BEFORE submitting the next one's append, so
+            # the server-side un-acked window stays bounded by one fetch
+            # chunk plus one ack chunk (see _subscribe). The append is
+            # durable at this point; the next append is queued behind it in
+            # the backend (serial per table by construction).
+            await self._ack_messages(chunk_msgs)
+
+    async def _ack_messages(self, messages: list) -> None:
+        """Ack a group of messages (already durably appended).
+
+        Called per sub-batch by :meth:`_on_batch`, so the un-acked window
+        drains in step with the append rate (see module docstring, "Ack
+        pacing"). The consume loop keeps feeding the batcher while we are
+        here, so new messages join ``_unacked_msgs`` after our snapshot —
+        each message is acked exactly once by the flush that appended its
+        rows.
+        """
+        try:
+            for msg in messages:
+                await msg.ack()
+        except Exception:
+            logger.exception("consumer[%s] ack failed", self.signal)
+            return
+        self._pending_messages -= len(messages)
+        self.messages_acked += len(messages)
+        # Remove the acked messages from the un-acked window. New messages
+        # appended while we were acking are *not* in this list, so removing by
+        # identity is safe. (The batch-level _unacked_count is decremented in
+        # _on_batch, not here, since _on_batch is called once per batch while
+        # this is called once per sub-batch.)
+        for msg in messages:
+            try:
+                self._unacked_msgs.remove(msg)
+            except ValueError:
+                pass
+
+    # ------------------------------------------------------------------
+    # Introspection (for package 5 metrics)
+    # ------------------------------------------------------------------
+
+    @property
+    def pending_messages(self) -> int:
+        return self._pending_messages
+
+    @property
+    def num_pending(self) -> int | None:
+        """Messages still in the stream awaiting delivery to this consumer
+        (the upstream backlog). Refreshed from the server by the poll loop;
+        None until the first refresh succeeds."""
+        return self._num_pending
+
+    @property
+    def num_ack_pending(self) -> int | None:
+        """Fetched but not yet acked (the in-flight window; bounded by
+        fetch_batch_size). None until the first refresh succeeds."""
+        return self._num_ack_pending
+
+    @property
+    def batcher_stats(self):
+        return self._batcher.stats
+
+    @property
+    def sink_stats(self):
+        return self._backend.sink_stats(self.signal)

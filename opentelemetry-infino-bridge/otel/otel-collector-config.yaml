@@ -1,0 +1,48 @@
+#
+# OTel Collector config for the infino-otel E2E docker-compose setup.
+#
+# Receives OTLP (logs, metrics, traces) on the standard OTLP ports and
+# forwards it to the `nats` compose service (NATS JetStream) via the NATS
+# exporter (synadia-io, v0.2.0).
+#
+# The exporter's per-signal subject defaults already match the daemon's
+# consumer subjects (otel_logs / otel_metrics / otel_spans), so they are not
+# overridden here. `jetstream: {}` enables JetStream (durable, acknowledged)
+# delivery — in v0.2.0 jetstream is a struct, so an empty map turns it on.
+# The exporter does NOT create the stream — the infino-otel daemon creates
+# otel-stream at startup.
+#
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  batch: {}
+
+exporters:
+  nats:
+    endpoint: nats://nats:4222
+    jetstream: {}
+    # Per-signal subjects (defaults shown for clarity; these match the daemon):
+    #   logs: otel_logs
+    #   metrics: otel_metrics
+    #   traces: otel_spans
+
+service:
+  pipelines:
+    logs:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [nats]
+    metrics:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [nats]
+    traces:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [nats]

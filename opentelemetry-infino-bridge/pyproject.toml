@@ -1,0 +1,29 @@
+[project]
+name = "infino-otel"
+version = "0.1.0"
+description = "Bridge OTel logs, metrics, and traces into Infino via NATS JetStream"
+requires-python = ">=3.10"
+dependencies = [
+    "nats-py>=2.7",
+    "infino>=0.1",
+    "pyarrow>=15.0",
+    "opentelemetry-proto>=1.20",
+    "prometheus-client>=0.20",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"

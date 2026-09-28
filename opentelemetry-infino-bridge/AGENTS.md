@@ -1,0 +1,147 @@
+# AGENTS.md — guide for LLM agents working in this repo
+
+## Project in one paragraph
+
+`infino-otel` bridges OpenTelemetry telemetry (logs, metrics, traces) into
+[Infino](https://infino.ai). A custom OTel Collector (NATS exporter compiled
+in) publishes OTLP/Protobuf to NATS JetStream subjects `otel_logs` /
+`otel_metrics` / `otel_spans` on a WorkQueue-retained stream; the
+`infino-otel` daemon (one Python process) pulls each subject with a durable
+pull consumer, decodes + transforms payloads in **forked transcode worker
+processes**, batches rows, appends to per-signal Infino tables through a
+**serial xmit chain** (one batch appending + one queued), and acks each
+message only after its rows are durably appended (at-least-once, in-order per
+signal).
+
+Source: [`infino-ai/solutions` → `opentelemetry-infino-bridge/`](https://github.com/infino-ai/solutions/opentelemetry-infino-bridge) — this directory is a subdirectory of that repo; the git root is one level up (`solutions/`).
+
+## Build & test
+
+- Venv: `.venv` (project venv; the host may run a newer CPython than the
+  image — the image is `python:3.14-slim`). Install: `pip install -e ".[dev]"`.
+- Tests: `.venv/bin/python -m pytest tests/ -q` (pytest `asyncio_mode=auto`
+  is set in `pyproject.toml`).
+- **NATS-gated tests** (`test_consumer.py`, the NATS test in
+  `test_consumer_xmit.py`, `smoke_main.py`) auto-skip unless `nats-server` is
+  on PATH or `NATS_SERVER_URL` is set. Standard pattern — a throwaway server:
+  ```sh
+  docker run -d --name infino-otel-nats-test -p 4223:4222 nats:2-alpine -js
+  NATS_SERVER_URL=nats://127.0.0.1:4223 .venv/bin/python -m pytest tests/ -q
+  docker rm -f infino-otel-nats-test
+  ```
+- Forking in pytest produces cosmetic
+  `DeprecationWarning: multi-threaded fork` noise (expected, not a failure).
+- Full stack: `docker compose up -d --build`; generate load with
+  `tools/gen_otel_stream.sh SIGNAL COUNT RATE`; monitor with
+  `python3 tools/infino-otel-stat` on the host (or `infino-otel-stat`
+  inside the image, via the 8080 port mapping).
+- **Do not start load tests or rebuild/restart the compose stack unless the
+  user asks** — they frequently run their own against the live stack.
+
+## Key invariants (do not break)
+
+1. **Ack only after durability.** A NATS message is acked only after its rows
+   are durably appended to Infino (at-least-once). Never ack before the
+   commit; never drop a message that failed to append (leave it un-acked so
+   JetStream redelivers it).
+2. **Poison vs. infrastructure failures** (see `backend.py`):
+   `TranscodeError` (undecodable payload) → ack + skip + count in
+   `decode_errors` (it would loop forever otherwise). `TranscodeTimeout`,
+   `WorkerDiedError`, `AppendError` → do **not** ack; `WorkerDiedError`
+   makes the backend fatal → daemon exits non-zero → container restart →
+   redelivery.
+3. **One writer per Infino table.** Infino allows a single writer per table;
+   appends are serialized per table by construction (single-thread append
+   executor / serial xmit chain). Do not introduce concurrent appends to the
+   same table.
+4. **Serial xmit chain, 1-deep WIP.** Flushed batches flow through at most
+   one in-flight + one queued batch, gated by a feed gate (after each
+   batcher `add`) *and* a top-of-loop gate (before fetch). Per-signal
+   client WIP ≤ 1 fetch chunk (≤ `FETCH_MAX_BYTES`) + 2 × `BATCH_MAX_BYTES`
+   + the batcher's in-progress buffer. A new fetch chunk can fire many
+   batcher flushes, so gating fetches alone does **not** bound the chain —
+   the feed gate is load-bearing.
+5. **`max_ack_pending = FETCH_BATCH_SIZE + ACK_CHUNK_ROWS`** (306 at
+   defaults). Changing `FETCH_BATCH_SIZE` or `ACK_CHUNK_ROWS` changes the
+   desired durable config; the consumer detects the mismatch and
+   **recreates the durable**, which redelivers the un-acked in-flight window
+   once. That is by design, but don't change these casually, and never
+   "fix" a duplicate-row report by loosening the ack contract.
+6. **WorkQueue retention.** The daemon requires `otel-stream` to use
+   WorkQueue retention (it migrates a stale Limits stream by delete +
+   recreate, dropping only in-flight un-acked messages). Don't switch the
+   stream back to Limits: acked messages would accumulate forever and any
+   durable recreation would re-ingest the whole backlog as duplicates.
+7. **Fork backend must be built before the event loop** (in `main()`, before
+   `asyncio.run`) — forking a threaded CPython process is unsafe; the NATS
+   client, metrics HTTP server, and append executors all start threads once
+   the loop runs.
+8. **protobuf upb is mandatory** on the decode path (~10x slower without
+   it). The Dockerfile asserts it at build time; keep that assert.
+9. **Infino 503s are transient** (message contains `server returned 503`) →
+   retry with backoff. **413s are permanent** for that batch → split it.
+   412/ConflictError is not expected with one writer per table.
+
+## Verification (ground truth)
+
+- **Lossless = exact Infino table-count deltas**, not stream sequence
+  numbers. Stream seqs are lifetime counters; daemon restarts reset
+  client-side counters. Query counts against a live stack inside the
+  container: `docker compose exec -T infino-otel python3
+  /app/tools/verify_infino.py --url /data/infino` (a second read-only
+  process is safe).
+- `tools/gen_otel_stream.sh`: `COUNT` is **per worker × 10 workers**
+  (`logs 1000000 0` = 10M records); `traces` sends 2 spans per count;
+  un-paced trace generation is lossy inside telemetrygen (pace with a rate).
+- `infino-otel-stat`'s TIME column runs on container clock (can be hours
+  behind host wall clock); the rates are still valid real-time deltas.
+
+## Repo conventions
+
+- **This directory is part of the `infino-ai/solutions` git repo** (git root
+  is `solutions/`, one level up) — stage paths relative to that root and make
+  careful, single-purpose edits.
+- **`.env` is private** (credentials). Never read, print, or commit it;
+  `env-example` is the safe template. Config is read in exactly one place:
+  `src/infino_otel/config.py` — add new env vars there, with a default, and
+  mirror them in `docker-compose.yml` / `env-example` / `Dockerfile` if they
+  are operator-facing.
+- **Image pins are major-version only, deliberately** (`nats:2-alpine`,
+  `python:3.14-slim`). Do not add minor/patch pins to the Dockerfiles; they
+  fall behind.
+- **Keep containers simple & repeatable**: official base images, no
+  entrypoint scripts that render configs or supervise siblings, healthchecks
+  that check one thing per container. (The pre-split single-image design is
+  what this rule exists to prevent.)
+- **Docs last, after validation**: update `README.md` / `docs/DESIGN.md` only
+  once the code they describe is tested and locked in. Keep them in sync
+  with `config.py` for every env var.
+- New tunables get an env var with a sensible default (not a code constant).
+- Prefer tests between each step over big-bang validation; the
+  fake-sink / fake-table patterns in `tests/` exist for exactly this.
+
+## Layout cheat sheet
+
+```
+src/infino_otel/
+  config.py       env config (single source of truth for all env vars)
+  main.py         entrypoint: Infino + backend built BEFORE asyncio.run
+  consumer.py     per-signal pull consumer; xmit chain; ack pacing (the heart)
+  backend.py      Backend seam: InProcessBackend / ForkBackend (transcode)
+  batcher.py      rows/bytes/idle batcher
+  sink.py         InfinoSink: table mgmt, batched append, retry/413-split
+  decode.py       OTLP proto → records        otlp.py: shared helpers
+  transform/      records → flat rows (per signal)
+  schemas/        generated pyarrow schemas (tools/generate_schemas.py)
+  metrics.py      prometheus metrics
+nats/nats-server.conf      static NATS config (max_payload 8MB, /data/jetstream)
+otel/                          collector image (ocb)
+tools/                         operator tools: infino-otel-stat (in the image),
+                               gen_otel_stream.sh, verify_infino.py (in the
+                               image); dev: generate_schemas.py, inspect_stream.py
+tests/                         pytest suite; NATS-gated tests auto-skip
+```
+
+Module docstrings in `consumer.py`, `backend.py`, and `main.py` document the
+non-obvious contracts (pull consumption, ack pacing, xmit chain, fork
+safety) — read them before touching those files, and keep them updated.
