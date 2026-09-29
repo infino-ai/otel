@@ -24,6 +24,18 @@ from infino_otel.backend import (  # noqa: E402
 )
 from tests.helpers import load_fixture  # noqa: E402
 
+# Suppression, scoped to this module and this exact message only: the pytest
+# process is multi-threaded (asyncio loop + threads from other tests), so
+# CPython emits a DeprecationWarning on every fork(). This is harness noise,
+# not a fork misuse — in production the daemon forks before any thread is
+# started (invariant: backend built before asyncio.run, see AGENTS.md), and
+# workers only do lock-free CPU-bound decode+transform. Broad suppression
+# is deliberately avoided so any *other* warning still surfaces.
+pytestmark = pytest.mark.filterwarnings(
+    "ignore:This process \\(pid=\\d+\\) is multi-threaded, "
+    "use of fork\\(\\) may lead to deadlocks in the child:DeprecationWarning"
+)
+
 
 def _payload(i: int) -> bytes:
     """Serialize a minimal ExportLogsServiceRequest with one log record."""

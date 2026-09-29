@@ -19,22 +19,27 @@ Source: [`infino-ai/solutions` → `opentelemetry-infino-bridge/`](https://githu
 
 - Venv: `.venv` (project venv; the host may run a newer CPython than the
   image — the image is `python:3.14-slim`). Install: `pip install -e ".[dev]"`.
-- Tests: `.venv/bin/python -m pytest tests/ -q` (pytest `asyncio_mode=auto`
-  is set in `pyproject.toml`).
+- Tests: `tools/run_tests.sh fast` (NATS-gated tests auto-skip) or
+  `tools/run_tests.sh full` (zero skips; the script starts and removes a
+  throwaway NATS when `nats-server` is not on PATH and `NATS_SERVER_URL` is
+  unset). Exit code is pytest's, so it chains (`run_tests.sh full && ...`).
+  pytest `asyncio_mode=auto` is set in `pyproject.toml`.
 - **NATS-gated tests** (`test_consumer.py`, the NATS test in
   `test_consumer_xmit.py`, `smoke_main.py`) auto-skip unless `nats-server` is
-  on PATH or `NATS_SERVER_URL` is set. Standard pattern — a throwaway server:
-  ```sh
-  docker run -d --name infino-otel-nats-test -p 4223:4222 nats:2-alpine -js
-  NATS_SERVER_URL=nats://127.0.0.1:4223 .venv/bin/python -m pytest tests/ -q
-  docker rm -f infino-otel-nats-test
-  ```
-- Forking in pytest produces cosmetic
-  `DeprecationWarning: multi-threaded fork` noise (expected, not a failure).
+  on PATH or `NATS_SERVER_URL` is set. Manual pattern (without the script) —
+  a throwaway server on 4223: `docker run -d --name infino-otel-nats-test
+  -p 4223:4222 nats:2-alpine -js`, then `NATS_SERVER_URL=nats://127.0.0.1:4223
+  .venv/bin/python -m pytest tests/ -q`, then `docker rm -f`. The tests
+  purge that server's `otel-stream` — never point at the live stack's NATS.
+- Forking in pytest emits a `DeprecationWarning: multi-threaded fork`
+  (harmless: production forks before any thread exists, see invariant 7).
+  It is suppressed in `tests/test_backend_fork.py` via a module-scoped
+  `pytestmark` filter matched to that exact message — keep it surgical;
+  do not widen it to blanket `DeprecationWarning` suppression.
 - Full stack: `docker compose up -d --build`; generate load with
-  `tools/gen_otel_stream.sh SIGNAL COUNT RATE`; monitor with
-  `python3 tools/infino-otel-stat` on the host (or `infino-otel-stat`
-  inside the image, via the 8080 port mapping).
+  `tools/gen_otel_stream.sh -s SIGNAL -c COUNT -r RATE` (run with `-h`
+  for all options); monitor with `python3 tools/infino-otel-stat` on the
+  host (or `infino-otel-stat` inside the image, via the 8080 port mapping).
 - **Do not start load tests or rebuild/restart the compose stack unless the
   user asks** — they frequently run their own against the live stack.
 
@@ -90,9 +95,9 @@ Source: [`infino-ai/solutions` → `opentelemetry-infino-bridge/`](https://githu
   container: `docker compose exec -T infino-otel python3
   /app/tools/verify_infino.py --url /data/infino` (a second read-only
   process is safe).
-- `tools/gen_otel_stream.sh`: `COUNT` is **per worker × 10 workers**
-  (`logs 1000000 0` = 10M records); `traces` sends 2 spans per count;
-  un-paced trace generation is lossy inside telemetrygen (pace with a rate).
+- `tools/gen_otel_stream.sh`: `-c COUNT` is **per worker × 10 workers**
+  (`-s logs -c 1000000 -r 0` = 10M records); `traces` sends 2 spans per
+  count; un-paced trace generation is lossy inside telemetrygen (pace with `-r`).
 - `infino-otel-stat`'s TIME column runs on container clock (can be hours
   behind host wall clock); the rates are still valid real-time deltas.
 
@@ -138,7 +143,8 @@ nats/nats-server.conf      static NATS config (max_payload 8MB, /data/jetstream)
 otel/                          collector image (ocb)
 tools/                         operator tools: infino-otel-stat (in the image),
                                gen_otel_stream.sh, verify_infino.py (in the
-                               image); dev: generate_schemas.py, inspect_stream.py
+                               image); dev: run_tests.sh, generate_schemas.py,
+                               inspect_stream.py
 tests/                         pytest suite; NATS-gated tests auto-skip
 ```
 

@@ -409,10 +409,10 @@ async def test_chunk_with_poisoned_message(nats_stream, monkeypatch):
     POISON = b"poison-marker"
     real_decode = decode.decode
 
-    def _poisoned_decode(signal, data):
+    def _poisoned_decode(signal, data, max_bytes=8 * 1024**2):
         if data.startswith(POISON):
             raise ValueError("simulated decode failure")
-        return real_decode(signal, data)
+        return real_decode(signal, data, max_bytes)
 
     monkeypatch.setattr(decode, "decode", _poisoned_decode)
     await consumer.start()

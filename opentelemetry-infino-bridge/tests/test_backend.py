@@ -55,10 +55,10 @@ async def test_transcode_batch_poison_indexed(monkeypatch):
     POISON = b"poison-marker"
     real_decode = decode.decode
 
-    def _poisoned(signal, data):
+    def _poisoned(signal, data, max_bytes=8 * 1024**2):
         if data.startswith(POISON):
             raise ValueError("simulated decode failure")
-        return real_decode(signal, data)
+        return real_decode(signal, data, max_bytes)
 
     monkeypatch.setattr(decode, "decode", _poisoned)
     payloads = [_payload(0), POISON + b"\x00" * 16, _payload(2)]

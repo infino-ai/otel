@@ -9,38 +9,105 @@
 # Requires telemetrygen on PATH (or set GOBIN to its install dir):
 #     go install github.com/open-telemetry/opentelemetry-collector-contrib/cmd/telemetrygen@latest
 #
-# Usage:
-#     tools/gen_otel_stream.sh SIGNAL [COUNT] [RATE_PER_SEC] [ENDPOINT]
-#
-#   SIGNAL   logs | metrics | traces | all
-#            (all = logs+metrics+traces generated concurrently, COUNT each)
-#   COUNT    number of records per worker (default 100)
-#   RATE     records per second (default 10.0) (set to 0 for no rate limit)
-#   ENDPOINT OTLP/gRPC endpoint (default 127.0.0.1:4317)
-#
-# Examples:
-#     tools/gen_otel_stream.sh logs 100 10.0
-#     tools/gen_otel_stream.sh metrics 50 5.0
-#     tools/gen_otel_stream.sh traces 25 5.0 127.0.0.1:4317
-#     tools/gen_otel_stream.sh all 1000 0
-#
-# WARNING (traces): telemetrygen sends 2 spans per --traces count (one parent
-# plus at least one child, enforced in its worker). At RATE 0 with large
-# per-worker counts, telemetrygen's OTel-Go-SDK batch processor silently DROPS
-# export batches (verified: 10 workers x 100k traces delivered only ~7%).
-# For lossless trace loads, pace the generation, e.g.
-#     tools/gen_otel_stream.sh traces 1000 200
-# (200/s per worker verified lossless end to end).
+# Run with no arguments (or -h) for full usage.
 #
 set -eu
 
-SIGNAL="${1:-logs}"
-COUNT="${2:-100}"
-RATE="${3:-10.0}"
-ENDPOINT="${4:-127.0.0.1:4317}"
-BATCH=100
-[ $BATCH -gt $COUNT ] && BATCH=$COUNT
+usage() {
+    cat <<'EOF'
+Usage: gen_otel_stream.sh -s SIGNAL [options]
+
+Generate synthetic OTel telemetry via telemetrygen for load testing.
+
+Options:
+  -s SIGNAL    Signal to generate: logs | metrics | traces | all
+               (all = logs+metrics+traces concurrently)
+  -c COUNT     Number of records per worker (default: 100)
+  -r RATE      Records per second per worker (default: 10.0; 0 = unlimited)
+  -e ENDPOINT  OTLP/gRPC endpoint (default: 127.0.0.1:4317)
+  -b BATCH     Batch size sent to telemetrygen (default: min(100, COUNT))
+  -w WORKERS   Number of telemetrygen workers (default: 10)
+  -h           Show this help
+
+Notes:
+  COUNT is per-worker; total records = COUNT x WORKERS.
+  Traces: telemetrygen sends 2 spans per --traces count (one parent + child).
+  Un-paced trace generation (rate 0, large counts) is lossy inside
+  telemetrygen's batch processor. Pace traces, e.g. -r 200.
+
+Examples:
+  # 100 logs per worker x 10 workers at 10/s:
+  gen_otel_stream.sh -s logs
+
+  # 1000 metrics per worker at 5/s:
+  gen_otel_stream.sh -s metrics -c 1000 -r 5.0
+
+  # 25 traces per worker (50 spans each) at 5/s:
+  gen_otel_stream.sh -s traces -c 25 -r 5.0
+
+  # 1M logs total (100k per worker), no rate limit:
+  gen_otel_stream.sh -s logs -c 100000 -r 0
+
+  # All three signals concurrently, 1000 each, no rate limit:
+  gen_otel_stream.sh -s all -c 1000 -r 0
+
+  # Custom endpoint and 20 workers:
+  gen_otel_stream.sh -s logs -e 10.0.0.5:4317 -w 20
+EOF
+}
+
+SIGNAL=""
+COUNT=100
+RATE=10.0
+ENDPOINT="127.0.0.1:4317"
+BATCH=0
 WORKERS=10
+
+while getopts ":s:c:r:e:b:w:h" opt; do
+    case "$opt" in
+        s) SIGNAL="$OPTARG" ;;
+        c) COUNT="$OPTARG" ;;
+        r) RATE="$OPTARG" ;;
+        e) ENDPOINT="$OPTARG" ;;
+        b) BATCH="$OPTARG" ;;
+        w) WORKERS="$OPTARG" ;;
+        h) usage; exit 0 ;;
+        :) echo "ERROR: -$OPTARG requires an argument" >&2; exit 1 ;;
+        *) echo "ERROR: unknown option -$OPTARG" >&2; usage >&2; exit 1 ;;
+    esac
+done
+
+if [ -z "$SIGNAL" ]; then
+    echo "ERROR: -s SIGNAL is required (logs|metrics|traces|all)" >&2
+    echo "" >&2
+    usage >&2
+    exit 1
+fi
+
+# Clamp batch to count if not explicitly set.
+if [ "$BATCH" -eq 0 ] || [ "$BATCH" -gt "$COUNT" ]; then
+    BATCH=$COUNT
+fi
+
+# Validate signal.
+case "$SIGNAL" in
+    logs|metrics|traces|all) ;;
+    *)
+        echo "ERROR: unknown signal '$SIGNAL' (expected logs|metrics|traces|all)" >&2
+        exit 1
+        ;;
+esac
+
+# Validate numeric params.
+case "$COUNT" in
+    ''|*[!0-9]*) echo "ERROR: -c must be a positive integer, got '$COUNT'" >&2; exit 1 ;;
+esac
+case "$WORKERS" in
+    ''|*[!0-9]*) echo "ERROR: -w must be a positive integer, got '$WORKERS'" >&2; exit 1 ;;
+esac
+case "$BATCH" in
+    ''|*[!0-9]*) echo "ERROR: -b must be a positive integer, got '$BATCH'" >&2; exit 1 ;;
+esac
 
 # Locate telemetrygen.
 if command -v telemetrygen >/dev/null 2>&1; then
@@ -85,10 +152,6 @@ case "$SIGNAL" in
         [ "$RC" -eq 0 ] || exit "$RC"
         echo "Done: sent $COUNT each of logs/metrics/traces."
         exit 0
-        ;;
-    *)
-        echo "ERROR: unknown signal '$SIGNAL' (expected logs|metrics|traces|all)" >&2
-        exit 1
         ;;
 esac
 

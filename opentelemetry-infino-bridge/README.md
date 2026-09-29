@@ -134,27 +134,30 @@ For a quick smoke test, use the bundled `telemetrygen` script:
 # Install telemetrygen (one-time):
 go install github.com/open-telemetry/opentelemetry-collector-contrib/cmd/telemetrygen@latest
 
+# Run with no args (or -h) for full help:
+GOBIN=$HOME/go/bin tools/gen_otel_stream.sh -h
+
 # Generate logs (100 per worker x 10 workers = 1000 total) at 10/s per worker:
-GOBIN=$HOME/go/bin tools/gen_otel_stream.sh logs 100 10.0
+GOBIN=$HOME/go/bin tools/gen_otel_stream.sh -s logs
 
-# Generate 50 metrics per worker:
-GOBIN=$HOME/go/bin tools/gen_otel_stream.sh metrics 50 5.0
+# Generate 50 metrics per worker at 5/s:
+GOBIN=$HOME/go/bin tools/gen_otel_stream.sh -s metrics -c 50 -r 5.0
 
-# Generate 25 traces per worker (2 spans each):
-GOBIN=$HOME/go/bin tools/gen_otel_stream.sh traces 25 5.0
+# Generate 25 traces per worker (2 spans each) at 5/s:
+GOBIN=$HOME/go/bin tools/gen_otel_stream.sh -s traces -c 25 -r 5.0
 
-# All three signals concurrently:
-GOBIN=$HOME/go/bin tools/gen_otel_stream.sh all 1000 0
+# All three signals concurrently, 1000 each, no rate limit:
+GOBIN=$HOME/go/bin tools/gen_otel_stream.sh -s all -c 1000 -r 0
 ```
 
 **Counting gotchas** (they bite every load test):
 
-- The script's `COUNT` is **per worker, with 10 workers** — `logs 1000000 0`
-  sends 10,000,000 logs, not 1,000,000.
+- The script's `-c COUNT` is **per worker, with 10 workers by default** —
+  `-s logs -c 1000000 -r 0` sends 10,000,000 logs, not 1,000,000.
 - `traces` sends **2 spans per count** (parent + child).
-- Un-paced trace generation (`RATE=0` with large counts) is lossy inside
+- Un-paced trace generation (`-r 0` with large counts) is lossy inside
   telemetrygen itself: its batch processor silently drops export batches.
-  Pace trace loads (e.g. `traces 1000 200`).
+  Pace trace loads (e.g. `-s traces -c 1000 -r 200`).
 
 ### 5. Verify data landed in Infino
 
@@ -514,17 +517,30 @@ buckets) are stored as JSON strings in dedicated columns.
 python3 -m venv .venv
 .venv/bin/pip install -e ".[dev]"
 
-# Run the test suite (NATS-gated integration tests auto-skip without NATS):
-.venv/bin/python -m pytest tests/ -q
+# Quick loop (NATS-gated integration tests auto-skip without a NATS server):
+tools/run_tests.sh fast
 
-# To also run the NATS-gated tests, start a throwaway server:
-docker run -d --name infino-otel-nats-test -p 4223:4222 nats:2-alpine -js
-NATS_SERVER_URL=nats://127.0.0.1:4223 .venv/bin/python -m pytest tests/ -q
-docker rm -f infino-otel-nats-test
+# Whole suite, zero skips. If no nats-server is on PATH and NATS_SERVER_URL
+# is unset, the script starts a throwaway NATS container and removes it
+# when done:
+tools/run_tests.sh full
 
 # Regenerate schemas from the OTel proto definitions (after upgrading
 # opentelemetry-proto):
 .venv/bin/python tools/generate_schemas.py
+```
+
+The exit code of `run_tests.sh` is pytest's, so it chains: e.g.
+`tools/run_tests.sh full && docker compose up -d --build`.
+
+To run the NATS-gated tests without the script, start a throwaway server
+and point the suite at it (the tests purge that server's `otel-stream`,
+so never point it at a server you're using, e.g. your live compose stack):
+
+```sh
+docker run -d --name infino-otel-nats-test -p 4223:4222 nats:2-alpine -js
+NATS_SERVER_URL=nats://127.0.0.1:4223 .venv/bin/python -m pytest tests/ -q
+docker rm -f infino-otel-nats-test
 ```
 
 See [DESIGN.md](docs/DESIGN.md) for the full architecture, work packages, and

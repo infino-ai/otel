@@ -120,6 +120,10 @@ class Config:
     # main() before the event loop so the workers are forked single-threaded.
     transcode_workers: int
 
+    # Decode: reject payloads larger than this before ParseFromString
+    # (defense-in-depth; NATS max_payload is the primary bound).
+    max_decode_bytes: int
+
     def infino_connect_uri(self) -> str:
         """Build the URI passed to ``infino.connect``.
 
@@ -166,4 +170,5 @@ def load_config() -> Config:
         poll_interval_s=_env_float("POLL_INTERVAL_S", 0.1),
         backlog_refresh_s=_env_float("BACKLOG_REFRESH_S", 1.0),
         transcode_workers=_env_int("TRANSCODE_WORKERS", 4),
+        max_decode_bytes=_env_bytes("MAX_DECODE_BYTES", 8 * 1024**2),
     )

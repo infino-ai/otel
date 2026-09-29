@@ -48,6 +48,10 @@ TRACES_TABLE=otel_traces
 # Forked decode/transform worker processes (transcode is GIL-bound, so this
 # is the parallelism knob). 0 = in-process backend (escape hatch).
 # TRANSCODE_WORKERS=4
+# Max payload size accepted by the decode layer (bytes or KiB/MiB/GiB suffix).
+# Should match nats-server.conf max_payload; oversized payloads are rejected
+# as poison messages (ack + skip) rather than parsed into memory.
+# MAX_DECODE_BYTES=8MiB
 
 # --- Ports -----------------------------------------------------------------
 # The following ports will be exposed on 0.0.0.0 on the host. The service

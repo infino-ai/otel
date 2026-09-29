@@ -75,7 +75,7 @@ APPEND_DURATION_BUCKETS = (
 # is float-precision noise — these are timestamps, so we re-render them as
 # integer seconds (``1790043978``) in the exposition text.
 _CREATED_VALUE_RE = re.compile(
-    r"^(infino_otel_[a-z0-9_]+_created\{[^}]*\} )([0-9.eE+\-]+)",
+    r"^(infino_otel_[a-z0-9_]+_created\{[^}]*\} )([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)",
     re.MULTILINE,
 )
 

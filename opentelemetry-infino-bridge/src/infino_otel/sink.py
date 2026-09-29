@@ -72,7 +72,6 @@ class SinkStats:
     errors: int = 0
     last_append_duration_s: float = 0.0
     last_error: str | None = None
-DEFAULT_MAX_DELAY = 30.0  # seconds
 
 
 class InfinoSink:

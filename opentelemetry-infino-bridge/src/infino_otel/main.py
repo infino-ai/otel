@@ -344,13 +344,15 @@ def main() -> int:
         # Fail fast if the table can't be opened/created.
         sinks[sig].ensure_table()
     if cfg.transcode_workers > 0:
-        backend: Backend = ForkBackend(sinks, cfg.transcode_workers)
+        backend: Backend = ForkBackend(
+            sinks, cfg.transcode_workers, max_decode_bytes=cfg.max_decode_bytes
+        )
         logger.info(
             "write backend: %d forked transcode workers",
             cfg.transcode_workers,
         )
     else:
-        backend = InProcessBackend(sinks)
+        backend = InProcessBackend(sinks, max_decode_bytes=cfg.max_decode_bytes)
         logger.info("write backend: in-process (TRANSCODE_WORKERS=0)")
     try:
         asyncio.run(run(cfg, sinks, backend))

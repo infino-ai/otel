@@ -82,6 +82,7 @@ services:
       ACK_CHUNK_ROWS: ${ACK_CHUNK_ROWS:-50}
       POLL_INTERVAL_S: ${POLL_INTERVAL_S:-0.1}
       BACKLOG_REFRESH_S: ${BACKLOG_REFRESH_S:-1.0}
+      MAX_DECODE_BYTES: ${MAX_DECODE_BYTES:-8MiB}
     volumes:
       - infino-otel:/data
     depends_on:

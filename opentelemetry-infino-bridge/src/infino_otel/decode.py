@@ -7,8 +7,12 @@ into a flat list of ``(record, resource, scope)`` tuples, which the transform
 layer consumes.
 
 The exporter's default marshaler is ``otlp_proto``. If a message is not valid
-OTLP/Protobuf, :func:`decode` returns an empty list (the caller decides how to
-account for it — typically a decode-error metric + nack).
+OTLP/Protobuf, :func:`decode` raises ``DecodeError`` (the caller treats this
+as a poison message: ack + skip + decode-error metric).
+
+Payloads larger than ``max_decode_bytes`` (config, default 8 MiB, matching
+NATS ``max_payload``) are rejected before parsing to prevent unbounded memory
+allocation from a malformed or maliciously oversized message.
 """
 
 from __future__ import annotations
@@ -34,8 +38,14 @@ class OtlpRecord:
     scope: Any | None
 
 
-def decode_logs(data: bytes) -> list[OtlpRecord]:
-    """Decode an ``ExportLogsServiceRequest`` into ``LogRecord`` records."""
+def decode_logs(data: bytes, max_bytes: int = 8 * 1024**2) -> list[OtlpRecord]:
+    """Decode an ``ExportLogsServiceRequest`` into ``LogRecord`` records.
+
+    Raises ``ValueError`` if the payload exceeds ``max_bytes``.
+    Raises ``DecodeError`` if the bytes are not valid OTLP/Protobuf.
+    """
+    if len(data) > max_bytes:
+        raise ValueError(f"payload too large: {len(data)} bytes (max {max_bytes})")
     req = logs_service_pb2.ExportLogsServiceRequest()
     req.ParseFromString(data)
     records: list[OtlpRecord] = []
@@ -46,8 +56,14 @@ def decode_logs(data: bytes) -> list[OtlpRecord]:
     return records
 
 
-def decode_traces(data: bytes) -> list[OtlpRecord]:
-    """Decode an ``ExportTraceServiceRequest`` into ``Span`` records."""
+def decode_traces(data: bytes, max_bytes: int = 8 * 1024**2) -> list[OtlpRecord]:
+    """Decode an ``ExportTraceServiceRequest`` into ``Span`` records.
+
+    Raises ``ValueError`` if the payload exceeds ``max_bytes``.
+    Raises ``DecodeError`` if the bytes are not valid OTLP/Protobuf.
+    """
+    if len(data) > max_bytes:
+        raise ValueError(f"payload too large: {len(data)} bytes (max {max_bytes})")
     req = trace_service_pb2.ExportTraceServiceRequest()
     req.ParseFromString(data)
     records: list[OtlpRecord] = []
@@ -58,12 +74,17 @@ def decode_traces(data: bytes) -> list[OtlpRecord]:
     return records
 
 
-def decode_metrics(data: bytes) -> list[OtlpRecord]:
+def decode_metrics(data: bytes, max_bytes: int = 8 * 1024**2) -> list[OtlpRecord]:
     """Decode an ``ExportMetricsServiceRequest`` into ``Metric`` records.
 
     One ``OtlpRecord`` per ``Metric`` (the transform layer fans each metric out
     to one row per data point).
+
+    Raises ``ValueError`` if the payload exceeds ``max_bytes``.
+    Raises ``DecodeError`` if the bytes are not valid OTLP/Protobuf.
     """
+    if len(data) > max_bytes:
+        raise ValueError(f"payload too large: {len(data)} bytes (max {max_bytes})")
     req = metrics_service_pb2.ExportMetricsServiceRequest()
     req.ParseFromString(data)
     records: list[OtlpRecord] = []
@@ -83,13 +104,18 @@ DECODE_BY_SIGNAL = {
 }
 
 
-def decode(signal: str, data: bytes) -> list[OtlpRecord]:
+def decode(
+    signal: str,
+    data: bytes,
+    max_bytes: int = 8 * 1024**2,
+) -> list[OtlpRecord]:
     """Decode ``data`` for the given signal.
 
-    Raises ``ValueError`` if the signal is unknown or the bytes are not valid
+    Raises ``ValueError`` if the signal is unknown or the payload exceeds
+    ``max_bytes``. Raises ``DecodeError`` if the bytes are not valid
     OTLP/Protobuf for that signal.
     """
     fn = DECODE_BY_SIGNAL.get(signal)
     if fn is None:
         raise ValueError(f"unknown signal: {signal!r}")
-    return fn(data)
+    return fn(data, max_bytes)

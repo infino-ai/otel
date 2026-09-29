@@ -136,8 +136,13 @@ class InProcessBackend(Backend):
     own the NATS pull, acks, and reconnection.
     """
 
-    def __init__(self, sinks: dict[str, InfinoSink]) -> None:
+    def __init__(
+        self,
+        sinks: dict[str, InfinoSink],
+        max_decode_bytes: int = 8 * 1024**2,
+    ) -> None:
         self._sinks = sinks
+        self._max_decode_bytes = max_decode_bytes
         self._append_executors = {
             sig: ThreadPoolExecutor(
                 max_workers=1, thread_name_prefix=f"infino-append-{sig}"
@@ -147,7 +152,7 @@ class InProcessBackend(Backend):
 
     async def transcode(self, signal: str, data: bytes) -> pa.RecordBatch:
         def work() -> pa.RecordBatch:
-            records = decode.decode(signal, data)
+            records = decode.decode(signal, data, self._max_decode_bytes)
             return transform.transform(signal, records)
 
         # Off the event loop: the OTLP decode is fast and the transform is
@@ -161,7 +166,7 @@ class InProcessBackend(Backend):
             outcomes: list[pa.RecordBatch | BaseException] = []
             for data in payloads:
                 try:
-                    records = decode.decode(signal, data)
+                    records = decode.decode(signal, data, self._max_decode_bytes)
                     outcomes.append(transform.transform(signal, records))
                 except Exception as e:
                     # Per-message poison: keep the outcome indexed to
@@ -192,7 +197,11 @@ class InProcessBackend(Backend):
             ex.shutdown(wait=True)
 
 
-def _transcode_worker(request_q: "queue_mod.Queue", response_q: "queue_mod.Queue") -> None:
+def _transcode_worker(
+    request_q: "queue_mod.Queue",
+    response_q: "queue_mod.Queue",
+    max_bytes: int = 8 * 1024**2,
+) -> None:
     """Transcode worker main loop (runs in a forked child process).
 
     Workers compete with each other for requests on ``request_q`` (the OS
@@ -214,7 +223,7 @@ def _transcode_worker(request_q: "queue_mod.Queue", response_q: "queue_mod.Queue
         outcomes: list[pa.RecordBatch | BaseException] = []
         for data in payloads:
             try:
-                records = decode.decode(signal, data)
+                records = decode.decode(signal, data, max_bytes)
                 outcomes.append(transform.transform(signal, records))
             except (TranscodeError, TranscodeTimeout) as e:
                 # Pass through unchanged: the parent's consumer treats
@@ -266,10 +275,12 @@ class ForkBackend(Backend):
         sinks: dict[str, InfinoSink],
         num_workers: int,
         request_timeout_s: float = 30.0,
+        max_decode_bytes: int = 8 * 1024**2,
     ) -> None:
         if num_workers < 1:
             raise ValueError(f"num_workers must be >= 1, got {num_workers}")
         self._request_timeout_s = request_timeout_s
+        self._max_decode_bytes = max_decode_bytes
         self._fatal: str | None = None
         self._fatal_event = asyncio.Event()
         self._closed = False
@@ -289,7 +300,7 @@ class ForkBackend(Backend):
         self._workers = [
             ctx.Process(
                 target=_transcode_worker,
-                args=(self._request_q, self._response_q),
+                args=(self._request_q, self._response_q, self._max_decode_bytes),
                 name=f"infino-transcode-{i}",
                 daemon=True,
             )
