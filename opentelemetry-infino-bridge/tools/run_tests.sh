@@ -3,8 +3,9 @@
 # Run the infino-otel test suite.
 #
 #   fast    quick loop; NATS-gated integration tests auto-skip
-#   full    whole suite, zero skips; a throwaway NATS server is started
-#           and removed automatically when none is already available
+#   full    whole suite, zero skips; the NATS config is syntax-checked and a
+#           throwaway NATS server (running our real config) is started and
+#           removed automatically when none is already available
 #
 # The exit code is pytest's, so `tools/run_tests.sh full && ...` chains.
 #
@@ -29,12 +30,14 @@ Run the infino-otel test suite.
           (test_consumer.py, the NATS test in test_consumer_xmit.py)
           auto-skip unless nats-server is on PATH or NATS_SERVER_URL
           is set.
-  full    Whole suite, zero skips. NATS is provided, in preference order:
+  full    Whole suite, zero skips. The NATS config (nats/nats-server.conf)
+          is first validated with `nats-server -t -c` and a failure aborts
+          the run. NATS is then provided, in preference order:
             1. nats-server on PATH   (the test fixture manages it)
             2. NATS_SERVER_URL set   (you provide a disposable server)
-            3. docker available      (a throwaway nats:2-alpine -js is
-                                      started on 127.0.0.1:4223 and
-                                      removed when the run finishes)
+            3. docker available      (a throwaway nats:2-alpine running our
+                                      real config is started on 127.0.0.1:4223
+                                      and removed when the run finishes)
 
 WARNING: the NATS-gated tests purge the otel-stream and drop its durable
 consumers. Never point NATS_SERVER_URL at a server in use (e.g. your
@@ -97,7 +100,41 @@ while True:
 PYEOF
 }
 
+# Validate nats/nats-server.conf with `nats-server -t -c` (parse-only; the
+# server does not start and no store is touched). Uses the local nats-server
+# binary if present, else the same nats:2-alpine image the compose service
+# runs, so the field names are checked against a real NATS. This is the gate
+# that catches a bad config (e.g. a misspelled JetStream field like
+# `max_disk`) before it takes the whole stack down.
+#   return 0 = valid, 1 = invalid, 2 = skipped (no tooling available)
+check_nats_config() {
+    local conf="$ROOT/nats/nats-server.conf"
+    if command -v nats-server >/dev/null 2>&1; then
+        nats-server -t -c "$conf"
+        return $?
+    fi
+    if command -v docker >/dev/null 2>&1; then
+        docker run --rm \
+            -v "$conf:/etc/nats-server.conf:ro" \
+            nats:2-alpine -t -c /etc/nats-server.conf
+        return $?
+    fi
+    echo "run_tests.sh: nats config check skipped (no nats-server on PATH, no docker)"
+    return 2
+}
+
 if [ "$MODE" = full ]; then
+    # Gate the whole run on a valid NATS config: a bad field here has taken
+    # down the live stack before, so fail before we provision anything.
+    check_nats_config || {
+        rc=$?
+        if [ "$rc" = 1 ]; then
+            echo "run_tests.sh: nats/nats-server.conf is invalid; fix it and re-run" >&2
+            exit 1
+        fi
+        # rc = 2: no local tooling to validate with (e.g. NATS_SERVER_URL with
+        # neither nats-server nor docker available) — note it and move on.
+    }
     if command -v nats-server >/dev/null 2>&1; then
         echo "run_tests.sh: nats-server on PATH; the test fixture manages it"
     elif [ -n "${NATS_SERVER_URL:-}" ]; then
@@ -124,9 +161,14 @@ if [ "$MODE" = full ]; then
             echo "run_tests.sh: 127.0.0.1:$NATS_PORT is already in use; stop it or set NATS_SERVER_URL" >&2
             exit 1
         fi
-        echo "run_tests.sh: starting throwaway NATS (nats:2-alpine -js) on 127.0.0.1:$NATS_PORT"
+        echo "run_tests.sh: starting throwaway NATS (nats:2-alpine, our real config) on 127.0.0.1:$NATS_PORT"
         docker rm -f "$NATS_CONTAINER" >/dev/null 2>&1 || true  # stale from a crashed run
-        docker run -d --name "$NATS_CONTAINER" -p "$NATS_PORT:4222" nats:2-alpine -js >/dev/null
+        # Exercise the actual nats/nats-server.conf (JetStream, max_payload,
+        # max_file, store_dir), not a bare `-js` server, so the full suite
+        # validates the config end to end, not just its syntax.
+        docker run -d --name "$NATS_CONTAINER" -p "$NATS_PORT:4222" \
+            -v "$ROOT/nats/nats-server.conf:/etc/nats-server.conf:ro" \
+            nats:2-alpine -c /etc/nats-server.conf >/dev/null
         STARTED_NATS=1
         # The tests' module-level skipif reads NATS_SERVER_URL at import time,
         # so it must be exported before pytest starts.

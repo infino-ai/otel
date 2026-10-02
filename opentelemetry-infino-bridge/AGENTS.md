@@ -109,6 +109,12 @@ Source: [`infino-ai/solutions` → `opentelemetry-infino-bridge/`](https://githu
 - **This directory is part of the `infino-ai/solutions` git repo** (git root
   is `solutions/`, one level up) — stage paths relative to that root and make
   careful, single-purpose edits.
+- **Full test before any check-in.** Do not `git add` / `git commit` any
+  change (code, config, docs) until `tools/run_tests.sh full` passes with
+  **zero skips**. `full` also validates `nats/nats-server.conf` (parse-check,
+  then a throwaway NATS started from the real config) and runs the NATS-gated
+  integration tests that `fast` skips — that coverage is how config and
+  consumer regressions are caught before they reach the live stack.
 - **`.env` is private** (credentials). Never read, print, or commit it;
   `env-example` is the safe template. Config is read in exactly one place:
   `src/infino_otel/config.py` — add new env vars there, with a default, and

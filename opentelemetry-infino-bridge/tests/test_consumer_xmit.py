@@ -397,7 +397,12 @@ async def test_wip_cap_under_real_consume_loop(nats_stream):
             await js.publish("otel_logs", payload)
 
         # The chain pins full (in-flight + queued) and the feed gate holds:
-        # exactly two batches' worth of messages have been received.
+        # no 3rd batch may be dispatched while gated. `messages_received`
+        # reaches 20 or 21 -- the 21st message of the burst is fetched and
+        # counted as received, but the per-message feed gate holds its add()
+        # before it can fill a 3rd batch. The WIP bound is "2 batches in the
+        # chain + empty batcher", not "exactly 20 received" (the consume loop
+        # counts the fetched 21st message before gating it).
         await _wait_until(
             lambda: (
                 consumer._xmit_inflight is not None
@@ -406,7 +411,7 @@ async def test_wip_cap_under_real_consume_loop(nats_stream):
             ),
             timeout=10.0,
         )
-        assert consumer.messages_received == 20
+        assert 20 <= consumer.messages_received <= 21
         assert consumer._batcher.pending_rows == 0
 
         # Release: everything drains, acked exactly once, losslessly.

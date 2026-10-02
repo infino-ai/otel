@@ -578,7 +578,7 @@ async def test_ack_pacing_slow_writer(nats_stream):
             return (
                 consumer.messages_acked > 0
                 and consumer.messages_acked < consumer.messages_received
-                and consumer._unacked_count <= 2
+                and len(consumer._unacked) <= 2
             )
 
         await _wait_until(_window_drained, timeout=10.0)
@@ -587,8 +587,8 @@ async def test_ack_pacing_slow_writer(nats_stream):
         await _wait_until(lambda: consumer.messages_acked == 6)
         assert consumer.messages_received == 6
         assert consumer.pending_messages == 0
-        assert consumer._unacked_count == 0
-        assert consumer._unacked_msgs == []
+        assert len(consumer._unacked) == 0
+        assert consumer._unacked == {}
         assert _count_rows(db, "it_logs_pace") == 6
     finally:
         await consumer.stop()
