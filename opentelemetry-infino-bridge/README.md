@@ -304,6 +304,7 @@ All configuration is via environment variables (set in `.env` for compose, or
 | `PROMETHEUS_PORT` | `8080` | Prometheus `/metrics` HTTP port. |
 | `OTEL_GRPC_PORT` | `4317` | OTLP/gRPC ingest port (compose only). |
 | `OTEL_HTTP_PORT` | `4318` | OTLP/HTTP ingest port (compose only). |
+| `OTELCOL_METRICS_PORT` | `8888` | OTel Collector internal Prometheus `/metrics` port (compose only). |
 
 ### Backpressure and batching
 
@@ -351,6 +352,18 @@ The daemon exposes Prometheus metrics on `PROMETHEUS_PORT` (default `8080`):
 curl http://localhost:8080/metrics
 ```
 
+The OTel Collector also exposes its own internal Prometheus endpoint on
+`OTELCOL_METRICS_PORT` (default `8888`):
+
+```
+curl http://localhost:8888/metrics
+```
+
+This is distinct from the daemon's endpoint: it reports the collector's
+`otelcol_receiver_accepted_*` / `otelcol_exporter_sent_*` counters — the
+upstream OTLP boundary (what the collector accepted from your clients vs. what
+it forwarded to NATS), useful for accounting losses at the ingest edge.
+
 Key metrics (all carry a `signal` label: `logs` / `metrics` / `traces`):
 
 | Metric | Type | Description |
@@ -363,6 +376,7 @@ Key metrics (all carry a `signal` label: `logs` / `metrics` / `traces`):
 | `infino_otel_infino_bytes_appended_total` | counter | Bytes written to Infino. |
 | `infino_otel_infino_retries_total` | counter | Transient 503 retries. |
 | `infino_otel_infino_errors_total{type}` | counter | Errors by type (`503` / `413` / `conflict` / `other`). |
+| `infino_otel_sink_consecutive_append_failures` | gauge | Consecutive failed Infino appends (sustained-failure signal; resets to `0` on a successful append). |
 | `infino_otel_messages_received_total` | counter | Messages received from NATS. |
 | `infino_otel_messages_acked_total` | counter | Messages acked (durable write confirmed). |
 | `infino_otel_pending_messages` | gauge | Current un-acked messages (in-flight window). |
@@ -481,6 +495,8 @@ buckets) are stored as JSON strings in dedicated columns.
   reach them can write telemetry into your Infino tables.
 - The daemon's Prometheus metrics port (**8080**) is likewise opened with no
   authentication; it exposes pipeline rates, queue depths, and error counters.
+- The OTel Collector's internal Prometheus port (**8888**) is opened the same
+  way; it exposes the collector's own ingest/export counters.
 - NATS (4222) is not published to the host in the reference compose; it is
   reachable from any container on the compose network, and that network has
   no auth by default.

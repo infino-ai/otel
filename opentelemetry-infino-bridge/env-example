@@ -71,3 +71,6 @@ PROMETHEUS_PORT=8080
 # OTel Collector OTLP ingest ports (gRPC, HTTP)
 OTEL_GRPC_PORT=4317
 OTEL_HTTP_PORT=4318
+# OTel Collector internal Prometheus /metrics port (compose-only host mapping;
+# the collector always binds 8888 inside its container)
+# OTELCOL_METRICS_PORT=8888
