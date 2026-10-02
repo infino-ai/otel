@@ -17,8 +17,9 @@ _ALL_VARS = (
     "LOGS_TABLE", "METRICS_TABLE", "TRACES_TABLE",
     "NATS_URL", "FETCH_BATCH_SIZE",
     "BATCH_MAX_ROWS", "BATCH_MAX_BYTES", "BATCH_IDLE_TIMEOUT_S", "ACK_CHUNK_ROWS",
+    "SINK_MAX_BATCH_BYTES", "SINK_MAX_BATCH_ROWS",
     "PROMETHEUS_PORT", "POLL_INTERVAL_S", "BACKLOG_REFRESH_S",
-    "TRANSCODE_WORKERS",
+    "TRANSCODE_WORKERS", "MAX_DECODE_BYTES",
 )
 
 
@@ -49,15 +50,19 @@ def test_defaults():
     assert cfg.metrics_table == "otel_metrics"
     assert cfg.traces_table == "otel_traces"
     assert cfg.nats_url == "nats://localhost"
-    assert cfg.fetch_batch_size == 256
-    assert cfg.batch_max_rows == 10_000
-    assert cfg.batch_max_bytes == 32 * 1024**2
-    assert cfg.ack_chunk_rows == 50
+    assert cfg.fetch_batch_size == 1024
+    assert cfg.fetch_max_bytes == 32 * 1024**2
+    assert cfg.batch_max_rows == 300_000
+    assert cfg.batch_max_bytes == 128 * 1024**2
+    assert cfg.ack_chunk_rows == 500_000
+    assert cfg.sink_max_batch_bytes == 64 * 1024**2
+    assert cfg.sink_max_batch_rows == 300_000
     assert cfg.batch_idle_timeout_s == 1.0
     assert cfg.prometheus_port == 8080
     assert cfg.poll_interval_s == 0.1
     assert cfg.backlog_refresh_s == 1.0
     assert cfg.transcode_workers == 4
+    assert cfg.max_decode_bytes == 32 * 1024**2
 
 
 def test_byte_suffix_parsing(monkeypatch):

@@ -38,7 +38,7 @@ DEFAULT_MAX_BATCH_BYTES = 64 * 1024 * 1024  # 64 MiB
 
 # Max rows per append (secondary bound; byte bound usually hits first for
 # wide rows, row bound protects against many tiny rows).
-DEFAULT_MAX_BATCH_ROWS = 100_000
+DEFAULT_MAX_BATCH_ROWS = 300_000
 
 # Retry parameters for transient 503 errors.
 DEFAULT_MAX_RETRIES = 8

@@ -146,7 +146,11 @@ async def run(
         for sig in ("logs", "metrics", "traces"):
             schema, index_spec = SCHEMAS[sig]
             table_name = getattr(cfg, _TABLE_ATTR[sig])
-            sinks[sig] = InfinoSink(db, table_name, schema, index_spec)
+            sinks[sig] = InfinoSink(
+                db, table_name, schema, index_spec,
+                max_batch_bytes=cfg.sink_max_batch_bytes,
+                max_batch_rows=cfg.sink_max_batch_rows,
+            )
             # Fail fast if the table can't be opened/created.
             sinks[sig].ensure_table()
 
@@ -225,6 +229,16 @@ async def run(
             sig, batch.row_count, batch.nbytes
         )
 
+    # A consumer-level fatal (e.g. its poll loop crashed) must stop the
+    # daemon so the container restarts and JetStream redelivers the un-acked
+    # messages — the same contract as a fatal backend (see below). Without
+    # this, a crashed poll loop would freeze one signal's ingestion silently.
+    stop_event = asyncio.Event()
+
+    def _on_consumer_fatal(reason: str) -> None:
+        logger.error("consumer fatal: %s; shutting down", reason)
+        stop_event.set()
+
     # --- Consumers ------------------------------------------------------
     for sig in ("logs", "metrics", "traces"):
         consumers[sig] = SignalConsumer(
@@ -242,6 +256,7 @@ async def run(
             poll_interval_s=cfg.poll_interval_s,
             backlog_refresh_s=cfg.backlog_refresh_s,
             on_batch=_on_batch(sig),
+            on_fatal=_on_consumer_fatal,
         )
         metrics.register_consumer(sig, consumers[sig])
 
@@ -254,7 +269,6 @@ async def run(
 
     # --- Wait for shutdown signal ----------------------------------------
     loop = asyncio.get_running_loop()
-    stop_event = asyncio.Event()
     for sig_name in (signal_mod.SIGINT, signal_mod.SIGTERM):
         try:
             loop.add_signal_handler(sig_name, stop_event.set)
@@ -340,7 +354,11 @@ def main() -> int:
     for sig in ("logs", "metrics", "traces"):
         schema, index_spec = SCHEMAS[sig]
         table_name = getattr(cfg, _TABLE_ATTR[sig])
-        sinks[sig] = InfinoSink(db, table_name, schema, index_spec)
+        sinks[sig] = InfinoSink(
+            db, table_name, schema, index_spec,
+            max_batch_bytes=cfg.sink_max_batch_bytes,
+            max_batch_rows=cfg.sink_max_batch_rows,
+        )
         # Fail fast if the table can't be opened/created.
         sinks[sig].ensure_table()
     if cfg.transcode_workers > 0:

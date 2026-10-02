@@ -214,6 +214,7 @@ def test_append_duration_observed(metrics):
     consumer = FakeConsumer()
     metrics.register_consumer("logs", consumer)
 
+    consumer.sink_stats.batches_appended = 1
     consumer.sink_stats.last_append_duration_s = 1.5
     metrics._sync_all()
     text = _text(metrics)
@@ -222,6 +223,21 @@ def test_append_duration_observed(metrics):
     # 1.5s falls in the (1.0, 2.5] bucket.
     assert _counter_value(text, "infino_otel_infino_append_duration_seconds_bucket",
                           {"signal": "logs", "le": "2.5"}) == 1
+
+    # Regression: a further sync with no new append must not re-observe the
+    # same duration (the histogram used to grow on every sync tick).
+    metrics._sync_all()
+    text = _text(metrics)
+    assert _counter_value(text, "infino_otel_infino_append_duration_seconds_count",
+                          {"signal": "logs"}) == 1
+
+    # A new append with a fresh duration is observed once more.
+    consumer.sink_stats.batches_appended = 2
+    consumer.sink_stats.last_append_duration_s = 0.2
+    metrics._sync_all()
+    text = _text(metrics)
+    assert _counter_value(text, "infino_otel_infino_append_duration_seconds_count",
+                          {"signal": "logs"}) == 2
 
 
 def test_all_signals_present_in_output(metrics):

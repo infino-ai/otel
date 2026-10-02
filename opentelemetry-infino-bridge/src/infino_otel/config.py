@@ -11,6 +11,8 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
+from infino_otel.sink import DEFAULT_MAX_BATCH_BYTES, DEFAULT_MAX_BATCH_ROWS
+
 
 def _env_str(name: str, default: str | None = None) -> str | None:
     val = os.environ.get(name)
@@ -105,6 +107,13 @@ class Config:
     # See the consumer module docstring ("Ack pacing").
     ack_chunk_rows: int
 
+    # Sink: bound on each Infino append() call (Arrow bytes and rows). The
+    # sink splits larger tables into sub-batches of at most these sizes. The
+    # 64 MiB default leaves headroom under Infino Cloud's 128 MiB request cap
+    # for the SDK's re-encode overhead; a 413 means split, a 503 means retry.
+    sink_max_batch_bytes: int
+    sink_max_batch_rows: int
+
     # Metrics
     prometheus_port: int
 
@@ -159,16 +168,18 @@ def load_config() -> Config:
         metrics_table=_env_str("METRICS_TABLE", "otel_metrics"),
         traces_table=_env_str("TRACES_TABLE", "otel_traces"),
         nats_url=_env_str("NATS_URL", "nats://localhost"),
-        fetch_batch_size=_env_int("FETCH_BATCH_SIZE", 256),
-        fetch_max_bytes=_env_bytes("FETCH_MAX_BYTES", 8 * 1024**2),
+        fetch_batch_size=_env_int("FETCH_BATCH_SIZE", 1024),
+        fetch_max_bytes=_env_bytes("FETCH_MAX_BYTES", 32 * 1024**2),
         fetch_timeout_s=_env_float("FETCH_TIMEOUT_S", 1.0),
-        batch_max_rows=_env_int("BATCH_MAX_ROWS", 10_000),
-        batch_max_bytes=_env_bytes("BATCH_MAX_BYTES", 32 * 1024**2),
+        batch_max_rows=_env_int("BATCH_MAX_ROWS", 300_000),
+        batch_max_bytes=_env_bytes("BATCH_MAX_BYTES", 128 * 1024**2),
         batch_idle_timeout_s=_env_float("BATCH_IDLE_TIMEOUT_S", 1.0),
-        ack_chunk_rows=_env_int("ACK_CHUNK_ROWS", 50),
+        ack_chunk_rows=_env_int("ACK_CHUNK_ROWS", 500_000),
+        sink_max_batch_bytes=_env_bytes("SINK_MAX_BATCH_BYTES", DEFAULT_MAX_BATCH_BYTES),
+        sink_max_batch_rows=_env_int("SINK_MAX_BATCH_ROWS", DEFAULT_MAX_BATCH_ROWS),
         prometheus_port=_env_int("PROMETHEUS_PORT", 8080),
         poll_interval_s=_env_float("POLL_INTERVAL_S", 0.1),
         backlog_refresh_s=_env_float("BACKLOG_REFRESH_S", 1.0),
         transcode_workers=_env_int("TRANSCODE_WORKERS", 4),
-        max_decode_bytes=_env_bytes("MAX_DECODE_BYTES", 8 * 1024**2),
+        max_decode_bytes=_env_bytes("MAX_DECODE_BYTES", 32 * 1024**2),
     )

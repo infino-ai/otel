@@ -36,13 +36,18 @@ METRICS_TABLE=otel_metrics
 TRACES_TABLE=otel_traces
 
 # --- Performance tuning
-# FETCH_BATCH_SIZE=256
-# FETCH_MAX_BYTES=8MiB
+# FETCH_BATCH_SIZE=1024
+# FETCH_MAX_BYTES=32MiB
 # FETCH_TIMEOUT_S=1.0
-# BATCH_MAX_ROWS=10000
-# BATCH_MAX_BYTES=32MiB
+# BATCH_MAX_ROWS=300000
+# BATCH_MAX_BYTES=128MiB
 # BATCH_IDLE_TIMEOUT_S=1.0
-# ACK_CHUNK_ROWS=50
+# ACK_CHUNK_ROWS=500000
+# Sink: bound on each Infino append (Arrow bytes and rows). Keep the byte
+# value under Infino Cloud's 128MiB request cap; the SDK re-encodes rows so
+# wire bytes can exceed client-side size (413 = split, 503 = retry).
+# SINK_MAX_BATCH_BYTES=64MiB
+# SINK_MAX_BATCH_ROWS=300000
 # POLL_INTERVAL_S=0.1
 # BACKLOG_REFRESH_S=1.0
 # Forked decode/transform worker processes (transcode is GIL-bound, so this
@@ -51,7 +56,7 @@ TRACES_TABLE=otel_traces
 # Max payload size accepted by the decode layer (bytes or KiB/MiB/GiB suffix).
 # Should match nats-server.conf max_payload; oversized payloads are rejected
 # as poison messages (ack + skip) rather than parsed into memory.
-# MAX_DECODE_BYTES=8MiB
+# MAX_DECODE_BYTES=32MiB
 
 # --- Ports -----------------------------------------------------------------
 # The following ports will be exposed on 0.0.0.0 on the host. The service

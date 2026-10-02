@@ -66,12 +66,15 @@ Source: [`infino-ai/solutions` → `opentelemetry-infino-bridge/`](https://githu
    + the batcher's in-progress buffer. A new fetch chunk can fire many
    batcher flushes, so gating fetches alone does **not** bound the chain —
    the feed gate is load-bearing.
-5. **`max_ack_pending = FETCH_BATCH_SIZE + ACK_CHUNK_ROWS`** (306 at
-   defaults). Changing `FETCH_BATCH_SIZE` or `ACK_CHUNK_ROWS` changes the
-   desired durable config; the consumer detects the mismatch and
-   **recreates the durable**, which redelivers the un-acked in-flight window
-   once. That is by design, but don't change these casually, and never
-   "fix" a duplicate-row report by loosening the ack contract.
+5. **Durable config: `max_ack_pending = FETCH_BATCH_SIZE + ACK_CHUNK_ROWS`
+   (501024 at defaults) and `ack_wait = ACK_WAIT_S` (600 s).** Changing
+   `FETCH_BATCH_SIZE`, `ACK_CHUNK_ROWS`, or `ACK_WAIT_S` changes the desired
+   durable config; the consumer detects the mismatch and **recreates the
+   durable**, which redelivers the un-acked in-flight window once. That is
+   by design, but don't change these casually. `ack_wait` must stay well
+   above the worst-case fetch→ack time — too short and messages redeliver
+   while still mid-pipeline, appending duplicate rows. Never "fix" a
+   duplicate-row report by loosening the ack contract.
 6. **WorkQueue retention.** The daemon requires `otel-stream` to use
    WorkQueue retention (it migrates a stale Limits stream by delete +
    recreate, dropping only in-flight un-acked messages). Don't switch the

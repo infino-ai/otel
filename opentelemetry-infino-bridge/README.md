@@ -309,15 +309,18 @@ All configuration is via environment variables (set in `.env` for compose, or
 
 | Variable | Default | Description |
 | -------- | ------- | ----------- |
-| `FETCH_BATCH_SIZE` | `256` | Messages requested per `fetch()` call from the JetStream pull consumer; also bounds the in-flight (fetched, not-yet-acked) window. Raise this if you see many small messages and idle-timeout flushes dominating. |
-| `FETCH_MAX_BYTES` | `8MiB` | Byte bound on each fetch chunk, in addition to the message bound: the per-fetch count is adapted (from a running average of observed message sizes) so a chunk's delivery stays under this. It exists because NATS' per-connection MaxPending (64 MiB) is a *byte* limit shared by all three consumers on the one NATS connection — a message-count bound alone cannot keep a chunk of large messages under it, and an oversized chunk triggers a slow-consumer drop and reconnect storm under a backlog. |
+| `FETCH_BATCH_SIZE` | `1024` | Messages requested per `fetch()` call from the JetStream pull consumer; also bounds the in-flight (fetched, not-yet-acked) window. Raise this if you see many small messages and idle-timeout flushes dominating. |
+| `FETCH_MAX_BYTES` | `32MiB` | Byte bound on each fetch chunk, in addition to the message bound: the per-fetch count is adapted (from a running average of observed message sizes) so a chunk's delivery stays under this. It exists because NATS' per-connection MaxPending (64 MiB) is a *byte* limit shared by all three consumers on the one NATS connection — a message-count bound alone cannot keep a chunk of large messages under it, and an oversized chunk triggers a slow-consumer drop and reconnect storm under a backlog. |
 | `FETCH_TIMEOUT_S` | `1.0` | How long a `fetch()` waits for a full chunk before returning what it has (or treating the window as idle). Only bounds idle/tail waits — with a backlog a fetch returns a full chunk immediately, so this does not affect mid-load throughput. |
-| `BATCH_MAX_ROWS` | `10000` | Flush the batch at this many rows. |
-| `BATCH_MAX_BYTES` | `32MiB` | Flush the batch at this many estimated bytes. |
+| `BATCH_MAX_ROWS` | `300000` | Flush the batch at this many rows. |
+| `BATCH_MAX_BYTES` | `128MiB` | Flush the batch at this many estimated bytes. |
 | `BATCH_IDLE_TIMEOUT_S` | `1.0` | Flush the batch after this much inactivity (essential for low-rate streams). |
-| `ACK_CHUNK_ROWS` | `50` | Drain pacing: a flushed batch is appended in sub-batches of at most this many rows, acking each sub-batch as soon as it is durable. This keeps the server-side un-acked window small while a backlog drains, so the drain keeps pace with the append rate. Lower it for a faster drain of a large backlog; raise it for larger, well-aggregated messages. |
+| `ACK_CHUNK_ROWS` | `500000` | Drain pacing: a flushed batch is appended in sub-batches of at most this many rows, acking each sub-batch as soon as it is durable. This keeps the server-side un-acked window small while a backlog drains, so the drain keeps pace with the append rate. Lower it for a faster drain of a large backlog; raise it for larger, well-aggregated messages. |
+| `SINK_MAX_BATCH_BYTES` | `64MiB` | Bound on each Infino append (Arrow bytes): the sink splits a flushed batch into sub-appends of at most this size. Keep under Infino Cloud's 128 MiB request cap — the SDK re-encodes rows, so wire bytes can exceed the client-side size (413 = split, 503 = retry). |
+| `SINK_MAX_BATCH_ROWS` | `300000` | Bound on each Infino append (rows); secondary to the byte bound (protects against many tiny rows). |
 | `POLL_INTERVAL_S` | `0.1` | Consume-loop poll interval. |
 | `BACKLOG_REFRESH_S` | `1.0` | Max interval between server-side backlog gauge refreshes (one JetStream API request per signal per refresh). |
+| `MAX_DECODE_BYTES` | `32MiB` | Reject payloads larger than this before decoding (defense-in-depth; should match NATS `max_payload`). |
 | `TRANSCODE_WORKERS` | `4` | Forked decode/transform worker processes. Transcode is GIL-bound, so this is the parallelism knob for the CPU-bound part of the pipeline. `0` = in-process backend (escape hatch for debugging). |
 
 The daemon consumes with a **pull** consumer (the server sends nothing until

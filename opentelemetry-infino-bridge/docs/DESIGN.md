@@ -167,6 +167,10 @@ order, sub-batches in batch order. NATS JetStream remains the only
 
 On shutdown the chain is drained: a final flush is issued and the chain runs
 to completion — an in-flight batch is never cancelled (durability first).
+Messages whose rows were *not* durably appended are left **un-acked** —
+never final-acked at stop: on WorkQueue an ack deletes the message, so
+final-acking would be silent data loss. The durable store redelivers them
+after `ack_wait` (at-least-once, no loss).
 
 #### Backpressure and batching
 
@@ -179,7 +183,7 @@ Queue depth is controlled at two independent points:
    server's MaxPending cap is a *byte* limit — and no further fetch is issued
    while the xmit chain is full. The in-flight (fetched, not-yet-acked)
    window is bounded by `max_ack_pending = FETCH_BATCH_SIZE + ACK_CHUNK_ROWS`
-   (306 at defaults) — *we* decide how much data is in flight, so the
+   (501024 at defaults) — *we* decide how much data is in flight, so the
    receive buffer can never overfill and the slow-consumer drop condition is
    impossible. A deep backlog drains smoothly, at append rate, instead of
    livelocking the consumer.
@@ -199,8 +203,8 @@ storm that no pending-limit tuning can fix. Pull inverts control and removes
 the failure mode structurally.
 
 Fetch chunks are bounded in *both* messages and bytes. The message count
-alone does not cap delivery size: a fetch of 256 messages at ~1 MiB each
-authorizes 256 MiB of delivery, far past NATS' 64 MiB per-connection
+alone does not cap delivery size: a fetch of 1024 messages at ~1 MiB each
+authorizes 1024 MiB of delivery, far past NATS' 64 MiB per-connection
 MaxPending — a *byte* limit shared by every consumer on the client
 connection. The server declares a slow consumer and drops the connection
 once pending bytes exceed it, which under a backlog of large messages turns
@@ -213,8 +217,8 @@ flushes to Infino when *any* trigger fires (whichever comes first):
 
 | Trigger | Env var | Default | Purpose |
 | ------- | ------- | ------- | ------- |
-| Row count | `BATCH_MAX_ROWS` | 10000 | Bound batch size for wide rows |
-| Byte size | `BATCH_MAX_BYTES` | 32 MiB | Bound batch size (feeds the sink's ≤64 MiB append cap) |
+| Row count | `BATCH_MAX_ROWS` | 300000 | Bound batch size for wide rows |
+| Byte size | `BATCH_MAX_BYTES` | 128 MiB | Bound batch size (feeds the sink's ≤64 MiB append cap) |
 | Idle timeout | `BATCH_IDLE_TIMEOUT_S` | 1.0 | So a trickle of small messages is still written promptly |
 
 The OTel Collector and NATS do **not** aggregate for us: the collector
@@ -232,9 +236,9 @@ the diagnostic for this condition.
 
 Pull-consumption env vars:
 
-* `FETCH_BATCH_SIZE` (default 256) — messages requested per `fetch()` call;
+* `FETCH_BATCH_SIZE` (default 1024) — messages requested per `fetch()` call;
   also the base of the in-flight (fetched, not-yet-acked) window bound
-* `FETCH_MAX_BYTES` (default 8MiB) — byte bound on each fetch chunk: the
+* `FETCH_MAX_BYTES` (default 32MiB) — byte bound on each fetch chunk: the
   per-fetch message count is adapted (running average of observed message
   sizes) so a chunk's delivery stays under this. NATS' per-connection
   MaxPending (64 MiB) is a *byte* limit shared by all consumers on the
@@ -251,11 +255,12 @@ Pull-consumption env vars:
 of at most `ACK_CHUNK_ROWS` rows, acking each sub-batch as soon as it is
 durable. Acks then keep pace with the append rate rather than arriving all at
 once at the end of the batch, so the server-side un-acked window
-(capped at `max_ack_pending = FETCH_BATCH_SIZE + ACK_CHUNK_ROWS`, 306 at
-defaults) stays small and the backlog drains in step with the append rate.
+(capped at `max_ack_pending = FETCH_BATCH_SIZE + ACK_CHUNK_ROWS`, 501024 at
+defaults) stays bounded and the backlog drains in step with the append rate.
 `ACK_CHUNK_ROWS` should be small enough that one chunk's bytes stay well
-under `BATCH_MAX_BYTES`; the default (50) suits the many-small-messages case
-and can be raised for large, well-aggregated messages.
+under `BATCH_MAX_BYTES`; the default (500000) is tuned for large,
+well-aggregated messages (the Cloud-throughput case) and can be lowered for a
+faster drain of a large backlog.
 
 **Stream retention (WorkQueue).** `otel-stream` uses WorkQueue retention:
 the server deletes a message once it is acked (ack + delete are one
@@ -264,8 +269,15 @@ backlog, and a recreated durable consumer can never re-read acked data — the
 failure mode of the old Limits retention, where acked messages accumulated
 forever and a stale-durable recreation re-ingested the whole backlog as
 duplicate rows. A crash between append and ack is recovered by the server
-redelivering the un-acked message after `ack_wait` (default 30 s) to the
-same durable consumer. On first start, an existing Limits-retention stream is
+redelivering the un-acked message after `ack_wait` to the same durable
+consumer. `ack_wait` is set to `ACK_WAIT_S` (600 s) in the durable config and
+reconciled on every bind like `max_ack_pending`: it must stay well above the
+worst-case fetch→ack time (draining the in-flight window at the minimum
+sustainable append rate). Too short, and a slow drain under load redelivers
+messages that are still mid-pipeline — the redelivered copies append
+duplicate rows (a 30 s ack_wait produced ~46% duplicate spans under a
+multi-signal load; 600 s eliminates it, at the cost of a slower redelivery
+after a crash). On first start, an existing Limits-retention stream is
 migrated by deleting and recreating it (the server refuses in-place
 retention changes); acked data is already in Infino, and only in-flight
 un-acked messages (bounded by the consumer's in-flight window) are dropped
@@ -527,16 +539,19 @@ annotated list:
 | `METRICS_TABLE` | `otel_metrics` | Table for OTel metrics (created if missing). |
 | `TRACES_TABLE` | `otel_traces` | Table for OTel traces (created if missing). |
 | `NATS_URL` | `nats://localhost` | NATS connection URL (compose sets `nats://nats`, the service name). |
-| `FETCH_BATCH_SIZE` | `256` | Messages requested per `fetch()` call; base of the in-flight window bound. |
-| `FETCH_MAX_BYTES` | `8MiB` | Byte bound on each fetch chunk (per-fetch count adapted from a running size estimate). |
+| `FETCH_BATCH_SIZE` | `1024` | Messages requested per `fetch()` call; base of the in-flight window bound. |
+| `FETCH_MAX_BYTES` | `32MiB` | Byte bound on each fetch chunk (per-fetch count adapted from a running size estimate). |
 | `FETCH_TIMEOUT_S` | `1.0` | How long a `fetch()` waits for a full chunk; only bounds idle/tail waits. |
-| `BATCH_MAX_ROWS` | `10000` | Flush the batch at this many rows. |
-| `BATCH_MAX_BYTES` | `32MiB` | Flush the batch at this many estimated bytes. |
+| `BATCH_MAX_ROWS` | `300000` | Flush the batch at this many rows. |
+| `BATCH_MAX_BYTES` | `128MiB` | Flush the batch at this many estimated bytes. |
 | `BATCH_IDLE_TIMEOUT_S` | `1.0` | Flush the batch after this much inactivity. |
-| `ACK_CHUNK_ROWS` | `50` | Append+ack sub-batch size for drain pacing. |
+| `ACK_CHUNK_ROWS` | `500000` | Append+ack sub-batch size for drain pacing. |
+| `SINK_MAX_BATCH_BYTES` | `64MiB` | Bound on each Infino append (Arrow bytes); the sink splits a flushed batch into sub-appends of at most this size. Keep under Infino Cloud's 128 MiB request cap. |
+| `SINK_MAX_BATCH_ROWS` | `300000` | Bound on each Infino append (rows); secondary to the byte bound. |
 | `PROMETHEUS_PORT` | `8080` | Prometheus `/metrics` HTTP port. |
 | `POLL_INTERVAL_S` | `0.1` | Consume-loop poll interval. |
 | `BACKLOG_REFRESH_S` | `1.0` | Max interval between server-side backlog gauge refreshes. |
+| `MAX_DECODE_BYTES` | `32MiB` | Reject payloads larger than this before decoding (defense-in-depth; should match NATS `max_payload`). |
 | `TRANSCODE_WORKERS` | `4` | Forked decode/transform worker processes. `0` = in-process backend (debugging). |
 
 Byte-valued variables accept `KiB`/`MiB`/`GiB` suffixes. Compose-only host

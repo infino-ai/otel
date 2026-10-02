@@ -358,15 +358,18 @@ class Metrics:
         err_delta = ss.errors - last["errors"]
         if err_delta > 0:
             self._errors[sig][self._classify_error(ss.last_error)].inc(err_delta)
+        # Append latency: observe the sink's most recent duration once per
+        # newly completed append. The sink retains only the last duration, so
+        # a sync that spans several appends observes the newest of them;
+        # re-observing on every sync tick (the old behavior) inflated the
+        # histogram with duplicates of the same value.
+        if ss.batches_appended > last["batches_appended"] and ss.last_append_duration_s > 0:
+            self._append_duration[sig].observe(ss.last_append_duration_s)
         last["rows_appended"] = ss.rows_appended
         last["bytes_appended"] = ss.bytes_appended
         last["batches_appended"] = ss.batches_appended
         last["retries"] = ss.retries
         last["errors"] = ss.errors
-
-        # Append latency (last observed duration).
-        if ss.last_append_duration_s > 0:
-            self._append_duration[sig].observe(ss.last_append_duration_s)
 
         # Ingest / queue depth.
         self._messages_received[sig].inc(

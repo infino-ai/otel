@@ -1,6 +1,7 @@
 # --- Secrets / local config ------------------------------------------------
 # Never commit live site settings or credentials.
 .env
+env-local
 
 # --- Python ----------------------------------------------------------------
 __pycache__/
@@ -29,6 +30,10 @@ infino-readback/
 # py-spy speedscope dumps embed absolute paths from the machine they were
 # captured on; keep them local.
 profiling/profile*.json
+
+# --- One-off operator tools ------------------------------------------------
+# Hardcoded to a specific test database; not part of the shipped stack.
+tools/drop_otel_test_db.py
 
 # --- Editor / OS -----------------------------------------------------------
 .idea/
