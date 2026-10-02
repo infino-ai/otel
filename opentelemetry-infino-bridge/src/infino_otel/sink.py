@@ -45,6 +45,13 @@ DEFAULT_MAX_RETRIES = 8
 DEFAULT_BASE_DELAY = 0.5  # seconds
 DEFAULT_MAX_DELAY = 30.0  # seconds
 
+# Sustained-failure observability (internal, not operator tunables). After
+# this many consecutive failed appends we log a warning (data is safe: un-acked
+# messages stay on the stream and are redelivered after ack_wait), and re-log
+# on an interval while the failure persists.
+_SUSTAINED_FAILURE_THRESHOLD = 3
+_SUSTAINED_RELOG_INTERVAL_S = 60.0
+
 
 def _is_transient_503(exc: Exception) -> bool:
     """True if the exception is a transient 503 (safe to retry).
@@ -72,6 +79,9 @@ class SinkStats:
     errors: int = 0
     last_append_duration_s: float = 0.0
     last_error: str | None = None
+    # Consecutive failed appends since the last success (sustained-failure
+    # signal; resets to 0 on a successful append).
+    consecutive_append_failures: int = 0
 
 
 class InfinoSink:
@@ -105,6 +115,9 @@ class InfinoSink:
         self._max_delay = max_delay
         self._table: infino.Table | None = None
         self.stats = SinkStats()
+        # Monotonic timestamp of the last sustained-failure log line; 0.0 means
+        # "not in a sustained failure" (used to throttle re-logs).
+        self._sustained_last_log = 0.0
 
     @property
     def table_name(self) -> str:
@@ -140,8 +153,39 @@ class InfinoSink:
         if table.num_rows == 0:
             return
         infino_table = self.ensure_table()
-        for batch in self._split_batches(table):
-            self._append_batch_with_retry(infino_table, batch)
+        try:
+            for batch in self._split_batches(table):
+                self._append_batch_with_retry(infino_table, batch)
+        except Exception:
+            self._note_append_failure()
+            raise
+        self._note_append_success()
+
+    def _note_append_success(self) -> None:
+        self.stats.consecutive_append_failures = 0
+        self._sustained_last_log = 0.0
+
+    def _note_append_failure(self) -> None:
+        n = self.stats.consecutive_append_failures + 1
+        self.stats.consecutive_append_failures = n
+        now = time.monotonic()
+        if n == _SUSTAINED_FAILURE_THRESHOLD:
+            logger.warning(
+                "sustained append failure on %r (%d consecutive failed appends) — "
+                "data is safe: un-acked messages stay on the NATS stream and are "
+                "redelivered after ack_wait; check Infino availability",
+                self._table_name, n,
+            )
+            self._sustained_last_log = now
+        elif (
+            n > _SUSTAINED_FAILURE_THRESHOLD
+            and now - self._sustained_last_log >= _SUSTAINED_RELOG_INTERVAL_S
+        ):
+            logger.warning(
+                "sustained append failure on %r still ongoing (%d consecutive failed appends)",
+                self._table_name, n,
+            )
+            self._sustained_last_log = now
 
     # ------------------------------------------------------------------
     # Batch splitting

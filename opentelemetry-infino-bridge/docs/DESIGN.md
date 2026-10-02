@@ -283,6 +283,44 @@ retention changes); acked data is already in Infino, and only in-flight
 un-acked messages (bounded by the consumer's in-flight window) are dropped
 in that one-time migration.
 
+#### Retry and backoff
+
+Every failure mode is **bounded** — there is no path that retries in a tight
+loop or spins on a hung connection. The layers:
+
+| Layer | Trigger | Behavior | Bounded by |
+| ----- | ------- | -------- | ---------- |
+| Sink append | `503` (transient) | Exponential backoff `0.5s → 30s`, ≤ 8 tries (~91 s), then raise → not acked | ~91 s per batch, then JetStream redelivery |
+| Sink append | `413` (over cap) | Split the batch in half and append the halves | — (finite: a single row is the floor) |
+| Sink append | `409` / `400` (permanent) | Raise → not acked | JetStream redelivery cadence |
+| NATS connection | Lost | Exponential backoff `1s → 30s`, rebind the consumer, respawn the loop | 30 s cap |
+| JetStream | Un-acked message | Redeliver after `ack_wait` (600 s) | **600 s** |
+| Backpressure | Over-delivery | Pull consumer's `max_ack_pending` (501024) | The server will not over-deliver |
+
+**Poison vs. infrastructure.** A message that cannot be decoded
+(`TranscodeError`) is acked and skipped (counted in `decode_errors`); leaving
+it un-acked would make JetStream redeliver it forever. A message whose rows
+could not be appended — `AppendError`, `TranscodeTimeout`, `WorkerDiedError` —
+is left **un-acked**, so the durable store redelivers it after `ack_wait`. The
+600 s `ack_wait` is the single bound on both the poison-retry cadence and the
+risk of a load-induced duplicate (a shorter value redelivers mid-pipeline and
+doubles rows, so it must stay well above the worst-case fetch→ack time).
+
+**Sustained-failure observability.** The sink tracks
+`consecutive_append_failures` per signal (exposed as the
+`infino_otel_sink_consecutive_append_failures` gauge) and logs a throttled
+warning once a failure persists (re-logged at most every 60 s). This surfaces
+"Infino is down / rejected and not recovering" without flooding the log; the
+data is safe because the un-acked messages remain on the stream.
+
+**Backpressure upstream.** The bounded in-flight window keeps client-side WIP
+constant, but the *server-side* store is capped too: JetStream's `max_disk`
+(8 G in the reference config) bounds total store usage. If the daemon stalls
+and appends stop, un-acked messages accumulate until the store is full, at
+which point new publishes are rejected (`507`); the OTel Collector's bounded
+exporter buffer then applies backpressure to the OTLP receivers instead of the
+local filesystem filling up.
+
 #### Metrics endpoint
 
 The daemon exposes metrics via a prometheus-compatible HTTP endpoint. All
@@ -309,6 +347,7 @@ throttle interaction above):
 
 * `infino_otel_infino_retries_total{signal}` — counter (transient 503 retries)
 * `infino_otel_infino_errors_total{signal, type}` — counter, `type` ∈ {`503`, `413`, `conflict`, `other`}
+* `infino_otel_sink_consecutive_append_failures{signal}` — gauge (consecutive failed appends; sustained-failure signal, resets to `0` on a successful append)
 
 **Ingest / queue depth** (the backpressure view):
 

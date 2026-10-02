@@ -257,6 +257,15 @@ class Metrics:
         self._nats_ack_pending = {
             sig: _nats_ack_pending.labels(signal=sig) for sig in SIGNALS
         }
+        _consecutive_failures = Gauge(
+            "infino_otel_sink_consecutive_append_failures",
+            "Consecutive failed Infino appends (sustained-failure signal)",
+            ["signal"],
+            registry=self._registry,
+        )
+        self._consecutive_failures = {
+            sig: _consecutive_failures.labels(signal=sig) for sig in SIGNALS
+        }
 
         # Per-signal "last seen" values, used to compute deltas for counters.
         self._last: dict[str, dict[str, float]] = {
@@ -393,6 +402,7 @@ class Metrics:
             self._nats_backlog[sig].set(consumer.num_pending)
         if consumer.num_ack_pending is not None:
             self._nats_ack_pending[sig].set(consumer.num_ack_pending)
+        self._consecutive_failures[sig].set(ss.consecutive_append_failures)
 
     @staticmethod
     def _classify_error(last_error: str | None) -> str:
