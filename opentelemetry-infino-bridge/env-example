@@ -12,6 +12,11 @@
 # `.env` is gitignored; never commit real credentials.
 #
 
+# --- Docker compose project name
+# This sets the prefix for container names; useful if you run multiple
+# instances on the same Docker host.
+#COMPOSE_PROJECT_NAME="opentelemetry-infino-bridge"
+
 # --- Infino connection -----------------------------------------------------
 # Local testing (data written to the infino-otel named volume, read back for testing):
 #   INFINO_URL=/data/infino
