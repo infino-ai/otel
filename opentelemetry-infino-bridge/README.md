@@ -34,37 +34,6 @@ backpressure model, the xmit chain, and the WIP bound. See the
 [Infino Documentation](https://infino.ai/docs) to learn more about the
 Infino engine and cloud service.
 
-## Tools
-
-Operator tools live in `tools/` — each is a standalone script. The shell
-script documents itself via `-h`; the Python tools via `--help`:
-
-| Tool | Purpose | Dependencies |
-| ---- | ------- | ------------ |
-| `tools/infino-otel-stat` | vmstat-style realtime monitor of the daemon's `/metrics` endpoint | none (Python 3 stdlib) |
-| `tools/gen_otel_stream.sh` | synthetic telemetry load generator (wraps `telemetrygen`) | [telemetrygen](https://github.com/open-telemetry/opentelemetry-collector-contrib/tree/main/cmd/telemetrygen) (Go) |
-| `tools/verify_infino.py` | row-count readback of the Infino tables (lossless verification) | [infino Python SDK](https://pypi.org/project/infino/) |
-
-Set up the pieces you need:
-
-```sh
-# infino-otel-stat — stdlib-only, nothing to install:
-python3 tools/infino-otel-stat -n 1
-
-# gen_otel_stream.sh — install telemetrygen once (requires Go):
-go install github.com/open-telemetry/opentelemetry-collector-contrib/cmd/telemetrygen@latest
-
-# verify_infino.py — the infino SDK in a venv (the Development venv below already has it):
-python3 -m venv .venv
-.venv/bin/pip install infino
-```
-
-`verify_infino.py` accepts the same `INFINO_URL` / `INFINO_DATABASE` /
-`INFINO_KEY` env vars as the daemon (or `--url` / `--database` / `--key`
-flags), so it can be pointed at the database the daemon writes to — a second
-read-only process is safe on a local-path database while the daemon is
-writing.
-
 ## Quick start (docker compose)
 
 ### 1. Get the code
@@ -179,13 +148,45 @@ docker compose exec -T infino-otel python3 /app/tools/verify_infino.py \
 ```
 
 Or copy the database out (e.g. after stopping the stack) and read it
-locally with the repo venv, from the repo root:
+locally with the repo venv (see [Tools](#tools) below to create it), from
+the repo root:
 
 ```sh
 docker cp "$(docker compose ps -q infino-otel):/data/infino" ./infino-readback
 .venv/bin/python tools/verify_infino.py --url infino-readback
 rm -rf ./infino-readback
 ```
+
+## Tools
+
+Operator tools live in `tools/` — each is a standalone script. The shell
+script documents itself via `-h`; the Python tools via `--help`:
+
+| Tool | Purpose | Dependencies |
+| ---- | ------- | ------------ |
+| `tools/infino-otel-stat` | vmstat-style realtime monitor of the daemon's `/metrics` endpoint | none (Python 3 stdlib) |
+| `tools/gen_otel_stream.sh` | synthetic telemetry load generator (wraps `telemetrygen`) | [telemetrygen](https://github.com/open-telemetry/opentelemetry-collector-contrib/tree/main/cmd/telemetrygen) (Go) |
+| `tools/verify_infino.py` | row-count readback of the Infino tables (lossless verification) | [infino Python SDK](https://pypi.org/project/infino/) |
+
+Set up the pieces you need:
+
+```sh
+# infino-otel-stat — stdlib-only, nothing to install:
+python3 tools/infino-otel-stat -n 1
+
+# gen_otel_stream.sh — install telemetrygen once (requires Go):
+go install github.com/open-telemetry/opentelemetry-collector-contrib/cmd/telemetrygen@latest
+
+# verify_infino.py — the infino SDK in a venv (the Development venv below already has it):
+python3 -m venv .venv
+.venv/bin/pip install infino
+```
+
+`verify_infino.py` accepts the same `INFINO_URL` / `INFINO_DATABASE` /
+`INFINO_KEY` env vars as the daemon (or `--url` / `--database` / `--key`
+flags), so it can be pointed at the database the daemon writes to — a second
+read-only process is safe on a local-path database while the daemon is
+writing.
 
 ## Using your own OTel Collector
 
