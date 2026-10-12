@@ -722,13 +722,24 @@ class SignalConsumer:
                     self._fetch_inflight = 0
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as ex:
             # Connection drop or client error: the poll loop (via the
             # client's disconnected_cb) will re-bind and re-spawn this loop.
-            logger.warning(
-                "consumer[%s] consume loop exited; awaiting reconnect", self.signal,
-                exc_info=True,
-            )
+            # One line, no backtrace: a drop is a routine event the daemon
+            # recovers from on its own (and during a stack restart it is
+            # expected); the exception type + message keep the cause
+            # visible, and a spurious unexpected exit repeats the line on
+            # every respawn — itself the actionable signal.
+            if self._stopped.is_set():
+                logger.info(
+                    "consumer[%s] consume loop exiting on shutdown "
+                    "(%s: %s)", self.signal, type(ex).__name__, ex,
+                )
+            else:
+                logger.warning(
+                    "consumer[%s] consume loop exited (%s: %s); awaiting "
+                    "reconnect", self.signal, type(ex).__name__, ex,
+                )
 
     def mark_disconnected(self) -> None:
         """Flag that the NATS connection dropped (called from the client's
@@ -1106,7 +1117,21 @@ class SignalConsumer:
         for msg in messages:
             try:
                 await msg.ack()
-            except Exception:
+            except Exception as e:
+                if self._stopped.is_set():
+                    # Shutdown with the NATS connection already gone (the
+                    # server stops concurrently on a stack restart): every
+                    # remaining ack in this chunk would fail the same way.
+                    # One line, no backtrace, and stop trying — the rest
+                    # stay un-acked and JetStream redelivers them after the
+                    # restart (at-least-once, no loss).
+                    logger.info(
+                        "consumer[%s] ack failed during shutdown (%s); "
+                        "leaving this and the remaining messages of the "
+                        "chunk un-acked for redelivery",
+                        self.signal, e,
+                    )
+                    break
                 logger.error(
                     "consumer[%s] ack failed for one message; its rows were "
                     "appended but the ack did not land — leaving it un-acked "

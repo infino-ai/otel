@@ -17,6 +17,10 @@ Lifecycle:
    stop the metrics poller (final sync), close NATS, close the backend.
    A fatal backend (dead transcode worker) exits non-zero so the container
    restarts and JetStream redelivers the un-acked messages.
+   Once shutdown begins the NATS client stops reconnecting and its errors
+   are logged as one-line INFOs: on a stack restart the peer usually goes
+   away before we finish draining, and a backtrace per dropped connection
+   is pure noise (see ``_make_nats_error_cb`` / ``_close_nats_quietly``).
 """
 
 from __future__ import annotations
@@ -25,7 +29,7 @@ import asyncio
 import logging
 import signal as signal_mod
 import sys
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import infino
@@ -123,6 +127,50 @@ def _start_metrics_server(metrics: Metrics, port: int) -> ThreadingHTTPServer:
     return server
 
 
+def _make_nats_error_cb(
+    is_shutting_down: Callable[[], bool],
+) -> Callable[[Exception], Awaitable[None]]:
+    """Build the NATS client's ``error_cb``: one line, never a backtrace.
+
+    The client routes every connection-level hiccup here: the EOF when the
+    server dies, and every failed connect once it starts its reconnect
+    loop. Mid-run the client's own reconnect machinery recovers from all
+    of them, and during a stack restart the peer is going away on purpose
+    (compose stops containers concurrently) — a Python backtrace per
+    occurrence buries real errors in routine noise. The exception stays
+    named on the line so the cause is still visible.
+    """
+
+    async def _nats_error_cb(ex: Exception) -> None:
+        if is_shutting_down():
+            logger.info(
+                "nats: error during shutdown (expected; the server may be "
+                "stopping first): %s", ex,
+            )
+        else:
+            logger.error("nats: encountered error: %s", ex)
+
+    return _nats_error_cb
+
+
+async def _close_nats_quietly(nc: nats.aio.client.Client) -> None:
+    """Close the NATS client without ever raising.
+
+    ``nc.close()`` flushes the transport before dropping it, which raises
+    (ConnectionResetError) when the server already went away — the normal
+    case on a stack restart, and harmless: un-acked messages redeliver
+    after the restart. Letting it unwind would print a traceback and exit
+    non-zero on an otherwise clean shutdown.
+    """
+    try:
+        await nc.close()
+    except Exception as e:
+        logger.info(
+            "nats: connection already gone during shutdown (%s); "
+            "closed locally", e,
+        )
+
+
 async def run(
     cfg: Config,
     sinks: dict[str, InfinoSink] | None = None,
@@ -154,6 +202,12 @@ async def run(
             # Fail fast if the table can't be opened/created.
             sinks[sig].ensure_table()
 
+    # Created before the NATS client so its error callback can check it:
+    # while set, connection errors are expected (we are exiting, or the
+    # peer is exiting alongside us) and the callback downgrades them to
+    # one-line INFOs instead of ERROR + backtrace.
+    stop_event = asyncio.Event()
+
     # --- NATS -----------------------------------------------------------
     # The NATS client's default error callback only logs, so client-side
     # errors (SlowConsumerError, connection resets) are otherwise invisible.
@@ -163,8 +217,7 @@ async def run(
     # notices the flag, tears down its (stale) subscription, and re-subscribes
     # once the client has reconnected. The client itself is resilient
     # (allow_reconnect), so we only need to refresh our JetStream subs.
-    async def _nats_error_cb(ex: Exception) -> None:
-        logger.error("nats: encountered error: %s", ex, exc_info=ex)
+    _nats_error_cb = _make_nats_error_cb(stop_event.is_set)
 
     # Consumers are populated below; the closure reads the dict by name, so it
     # sees the populated entries when the callback fires.
@@ -233,8 +286,7 @@ async def run(
     # daemon so the container restarts and JetStream redelivers the un-acked
     # messages — the same contract as a fatal backend (see below). Without
     # this, a crashed poll loop would freeze one signal's ingestion silently.
-    stop_event = asyncio.Event()
-
+    # (stop_event itself was created above, before the NATS client.)
     def _on_consumer_fatal(reason: str) -> None:
         logger.error("consumer fatal: %s; shutting down", reason)
         stop_event.set()
@@ -302,6 +354,15 @@ async def run(
         cancelled = True
 
     # --- Graceful shutdown (signal, cancellation, or fatal backend) ------
+    # Also covers the cancellation path (stop_event may not be set yet):
+    # from here on the NATS error callback reports shutdown-time drops as
+    # expected one-line INFOs rather than ERROR backtraces.
+    stop_event.set()
+    # The daemon is exiting; the client must never reconnect. If the peer
+    # is also going down (compose stops containers concurrently), reconnect
+    # attempts would only fail against a dead server while we drain.
+    # nats-py re-reads this option on every failed read/connect.
+    nc.options["allow_reconnect"] = False
     if fatal_task is not None:
         fatal_task.cancel()
         try:
@@ -312,7 +373,7 @@ async def run(
         await consumer.stop()
     await metrics.stop()
     http_server.shutdown()
-    await nc.close()
+    await _close_nats_quietly(nc)
     if backend is not None:
         # The shared backend outlives the consumers: consumer.stop() has
         # drained every in-flight append, so the forked transcode workers

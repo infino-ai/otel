@@ -13,7 +13,8 @@ Covered:
 (b) the feed gate blocks at 1 in-flight + 1 queued (WIP bound),
 (c) ack-after-commit per sub-batch,
 (d) mid-batch append failure → no ack + the chain survives,
-(e) stop() drains a queued batch.
+(e) stop() drains a queued batch,
+(f) ack failure on a dead connection during shutdown → one line + abort.
 
 Plus one integration test (real NATS) that the *actual consume loop* honours
 the WIP bound end to end.
@@ -22,6 +23,7 @@ the WIP bound end to end.
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import shutil
 import sys
@@ -347,6 +349,45 @@ async def test_stop_drains_queued_batch():
     assert log.entries == ["c1", "ack1", "c2", "ack2", "c3", "ack3"]
     assert c._xmit_inflight is None
     assert c._xmit_queued is None
+
+
+# ---------------------------------------------------------------------------
+# (f) Ack failure on a dead connection during shutdown: one line + abort
+# ---------------------------------------------------------------------------
+
+
+class _DeadLinkMsg(FakeMsg):
+    """A message whose ack() always raises (NATS connection already gone)."""
+
+    def __init__(self, log: EventLog, seq: int) -> None:
+        super().__init__(log, seq)
+        self.ack_attempts = 0
+
+    async def ack(self) -> None:
+        self.ack_attempts += 1
+        raise ConnectionResetError("Connection lost")
+
+
+async def test_ack_failure_during_shutdown_aborts_quietly(caplog):
+    # Stack restart: NATS stops first, so the final drain's acks hit a dead
+    # connection. The contract stays at-least-once (nothing counted acked,
+    # the rest of the chunk is not even tried), and the operator sees one
+    # INFO line — not one ERROR backtrace per remaining message.
+    log = EventLog()
+    sink = FakeSink(log)
+    c = _make_consumer(sink)
+    c._stopped.set()
+    msgs = [_DeadLinkMsg(log, 10 + i) for i in range(3)]
+    with caplog.at_level(logging.INFO, logger="infino_otel.consumer"):
+        await c._ack_messages(msgs)  # must not raise
+    assert [m.ack_attempts for m in msgs] == [1, 0, 0]  # aborted after first
+    assert c.messages_acked == 0  # nothing counted; all stay un-acked
+    recs = [
+        r for r in caplog.records if "ack failed during shutdown" in r.getMessage()
+    ]
+    assert len(recs) == 1
+    assert recs[0].levelno == logging.INFO
+    assert recs[0].exc_info is None
 
 
 # ---------------------------------------------------------------------------
