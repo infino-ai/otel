@@ -304,6 +304,7 @@ async def run(
             batch_max_rows=cfg.batch_max_rows,
             batch_max_bytes=cfg.batch_max_bytes,
             ack_chunk_rows=cfg.ack_chunk_rows,
+            append_timeout_s=cfg.infino_timeout,
             batch_idle_timeout_s=cfg.batch_idle_timeout_s,
             poll_interval_s=cfg.poll_interval_s,
             backlog_refresh_s=cfg.backlog_refresh_s,

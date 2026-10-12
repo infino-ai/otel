@@ -21,10 +21,10 @@
 #   - otelcol-nats:e2e  (from ./otel/Dockerfile.collector, via ocb; first
 #     build takes a minute or two for the Go compile, then it is cached)
 #
-# Then generate synthetic telemetry (requires telemetrygen):
-#     GOBIN=$HOME/go/bin tools/gen_otel_stream.sh logs 100 10.0
-#     GOBIN=$HOME/go/bin tools/gen_otel_stream.sh metrics 50 5.0
-#     GOBIN=$HOME/go/bin tools/gen_otel_stream.sh traces 25 5.0
+# Then generate synthetic telemetry (requires telemetrygen; `-h` for options):
+#     GOBIN=$HOME/go/bin tools/gen_otel_stream.sh -s logs -c 100 -r 10.0
+#     GOBIN=$HOME/go/bin tools/gen_otel_stream.sh -s metrics -c 50 -r 5.0
+#     GOBIN=$HOME/go/bin tools/gen_otel_stream.sh -s traces -c 25 -r 5.0
 #
 # Verify the data landed in Infino (named volume `infino-otel`; the database
 # is at /data/infino in the container):
@@ -63,6 +63,10 @@ services:
       INFINO_URL: ${INFINO_URL:-/data/infino}
       INFINO_KEY: ${INFINO_KEY:-}
       INFINO_DATABASE: ${INFINO_DATABASE:-}
+      # Append watchdog: an Infino append slower than this is treated as
+      # failed — no ack, so JetStream redelivers it. Bounds a hung connection
+      # (the Infino SDK has no request timeout of its own). 0 disables it.
+      INFINO_TIMEOUT: ${INFINO_TIMEOUT:-30}
       # Tables (create if missing).
       LOGS_TABLE: ${LOGS_TABLE:-otel_logs}
       METRICS_TABLE: ${METRICS_TABLE:-otel_metrics}
@@ -85,6 +89,9 @@ services:
       POLL_INTERVAL_S: ${POLL_INTERVAL_S:-0.1}
       BACKLOG_REFRESH_S: ${BACKLOG_REFRESH_S:-1.0}
       MAX_DECODE_BYTES: ${MAX_DECODE_BYTES:-32MiB}
+      # Transcode parallelism: forked decode/transform worker processes
+      # (0 = in-process backend, debugging escape hatch).
+      TRANSCODE_WORKERS: ${TRANSCODE_WORKERS:-4}
     volumes:
       - infino-otel:/data
     depends_on:

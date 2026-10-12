@@ -40,12 +40,15 @@ RUN python3 -c "from google.protobuf.internal import api_implementation as a; as
 COPY healthcheck.py /healthcheck.py
 
 # Operator tools (single scripts; verify_infino.py needs only the `infino`
-# package the daemon already pulls in). COPY preserves the exec bit, so
-# `infino-otel-stat` is directly runnable in-container (e.g. for benchmarking
+# package the daemon already pulls in, e2e_check.py is stdlib-only). COPY
+# preserves the exec bit, so `infino-otel-stat` is directly runnable
+# in-container (e.g. for benchmarking
 # without a host port mapping); verify_infino.py gives in-container row-count
-# readback against the local-path database.
+# readback against the local-path database; e2e_check.py supplies the boundary
+# counters that tools/run_loss_test.sh drives from the host.
 COPY tools/infino-otel-stat /usr/local/bin/infino-otel-stat
 COPY tools/verify_infino.py /app/tools/verify_infino.py
+COPY tools/e2e_check.py /app/tools/e2e_check.py
 
 # Runtime defaults. NATS_URL is set by docker-compose (nats://nats, the
 # compose service name); standalone runs fall back to nats://localhost.
@@ -62,15 +65,18 @@ ENV SINK_MAX_BATCH_ROWS=300000
 ENV POLL_INTERVAL_S=0.1
 ENV BACKLOG_REFRESH_S=1.0
 ENV MAX_DECODE_BYTES=32MiB
+ENV TRANSCODE_WORKERS=4
 ENV LOGS_TABLE=otel_logs
 ENV METRICS_TABLE=otel_metrics
 ENV TRACES_TABLE=otel_traces
 
-# Infino connection (INFINO_URL, INFINO_KEY, INFINO_DATABASE, INFINO_TIMEOUT)
-# is deliberately NOT declared here: config parsing treats an empty value as
-# unset, so the daemon fails fast at startup with a clear "INFINO_URL is
-# required" error instead of a confusing later failure. Pass them via
-# `docker run -e` / compose; never bake secrets into the image.
+# Infino connection (INFINO_URL, INFINO_KEY, INFINO_DATABASE) is deliberately
+# NOT declared here: config parsing treats an empty value as unset, so the
+# daemon fails fast at startup with a clear "INFINO_URL is required" error
+# instead of a confusing later failure. Pass them via `docker run -e` /
+# compose; never bake secrets into the image. INFINO_TIMEOUT is omitted for a
+# different reason: it is optional and config.py already defaults it (30 s),
+# so declaring it here would be a second copy to keep in sync.
 
 # Infino durable storage (local-path backend: INFINO_URL=/data/infino).
 VOLUME ["/data"]

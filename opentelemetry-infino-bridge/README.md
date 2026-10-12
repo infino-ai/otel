@@ -1,10 +1,10 @@
-# infino-otel
+# OpenTelemetry to Infino Bridge
 
-Bridge OpenTelemetry telemetry (logs, metrics, traces) into [Infino](https://infino.ai) via NATS JetStream.
+Bridge OpenTelemetry streams (logs, metrics, traces) into [Infino](https://infino.ai) via NATS JetStream.
 
 ```
 OTel entities ──OTLP──► OTel Collector ──NATS JetStream──► infino-otel daemon ──► Infino
-                          (collector)        (nats)             (one process)      otel_logs
+                          (collector)        (nats)                                otel_logs
                                                                                    otel_metrics
                                                                                    otel_traces
 ```
@@ -12,8 +12,8 @@ OTel entities ──OTLP──► OTel Collector ──NATS JetStream──► i
 The reference `docker-compose.yml` runs three services: a standalone
 `nats` (JetStream), the `infino-otel` daemon (consumes the OTel subjects,
 transforms, and appends to Infino), and a custom `collector` (OTLP receiver +
-NATS exporter) so you can send telemetry to a standard OTLP port and watch it
-land in Infino. Delivery is **at-least-once**: a message is acknowledged only
+NATS exporter). This enables telemetry on a standard OTLP port to be loaded
+into Infino. Delivery is **at-least-once**: a message is acknowledged only
 after it is durably written to Infino.
 
 ## How it works
@@ -36,14 +36,14 @@ Infino engine and cloud service.
 
 ## Tools
 
-Operator tools live in `tools/` — each is a standalone script that
-self-documents via `--help` (or its header comments):
+Operator tools live in `tools/` — each is a standalone script. The shell
+script documents itself via `-h`; the Python tools via `--help`:
 
 | Tool | Purpose | Dependencies |
 | ---- | ------- | ------------ |
 | `tools/infino-otel-stat` | vmstat-style realtime monitor of the daemon's `/metrics` endpoint | none (Python 3 stdlib) |
-| `tools/gen_otel_stream.sh` | synthetic telemetry load generator (wraps `telemetrygen`) | `telemetrygen` (Go) |
-| `tools/verify_infino.py` | row-count readback of the Infino tables (lossless verification) | `infino` (Python SDK) |
+| `tools/gen_otel_stream.sh` | synthetic telemetry load generator (wraps `telemetrygen`) | [telemetrygen](https://github.com/open-telemetry/opentelemetry-collector-contrib/tree/main/cmd/telemetrygen) (Go) |
+| `tools/verify_infino.py` | row-count readback of the Infino tables (lossless verification) | [infino Python SDK](https://pypi.org/project/infino/) |
 
 Set up the pieces you need:
 
@@ -78,9 +78,11 @@ cd solutions/opentelemetry-infino-bridge
 
 ```sh
 cp env-example .env
-# Edit .env: set INFINO_URL, INFINO_KEY, INFINO_DATABASE for Infino Cloud,
-# or leave the defaults for local-path Infino (data in the infino-otel
-# named volume, mounted at /data in the container).
+# Edit .env for your target:
+#   Infino Cloud  -> set INFINO_URL, INFINO_KEY, INFINO_DATABASE
+#   local Infino  -> set INFINO_URL=/data/infino and clear INFINO_KEY and
+#                    INFINO_DATABASE (data goes in the infino-otel named
+#                    volume, mounted at /data in the container)
 ```
 
 For **Infino Cloud**:
@@ -181,7 +183,7 @@ locally with the repo venv, from the repo root:
 
 ```sh
 docker cp "$(docker compose ps -q infino-otel):/data/infino" ./infino-readback
-.venv/bin/python tools/verify_infino.py --url infino-readback/infino
+.venv/bin/python tools/verify_infino.py --url infino-readback
 rm -rf ./infino-readback
 ```
 
@@ -232,7 +234,14 @@ receivers:
         endpoint: 0.0.0.0:4318
 
 processors:
-  batch: {}
+  # Larger collector batches than the OTel defaults: fewer, bigger NATS
+  # messages raise Infino append throughput over the small defaults, and the
+  # daemon re-batches for Infino downstream regardless of collector batch size.
+  batch:
+    timeout: 1000ms
+    send_batch_size: 65536
+
+
 
 exporters:
   nats:
@@ -259,7 +268,7 @@ The exporter's per-signal subject defaults (`otel_logs`, `otel_metrics`,
 `otel_spans`) match the daemon's consumers, so no subject overrides are needed.
 
 Note the NATS server's `max_payload` must be raised (the repo's
-`nats/nats-server.conf` uses `8MB`): the exporter publishes whole export
+`nats/nats-server.conf` uses `32MB`): the exporter publishes whole export
 batches as single messages, which exceed the 1 MB default under load. The
 collector's `batch` processor controls message size — with it enabled, the
 upstream batch size matters less than it looks, since the daemon re-batches
@@ -286,7 +295,7 @@ All configuration is via environment variables (set in `.env` for compose, or
 | -------- | ------- | ----------- |
 | `INFINO_KEY` | — | Infino API key (required for Cloud). |
 | `INFINO_DATABASE` | — | Database name, appended to `INFINO_URL` if the URL has no path. Created at startup if missing. |
-| `INFINO_TIMEOUT` | — | Timeout (seconds) for Infino operations. |
+| `INFINO_TIMEOUT` | `30` | **Append watchdog**, seconds. An Infino append slower than this is treated as failed: one warning line in the log, the batch is **not** acked, and JetStream redelivers it after `ack_wait`. Bounds a hung connection — the Infino SDK exposes no request timeout, so without it a silent connection would stall that signal forever with nothing logged. Counted as `infino_otel_infino_errors_total{type="timeout"}`. `0` disables the watchdog. A timed-out batch may still have committed server-side, so its redelivery can duplicate rows (at-least-once). |
 
 ### Tables
 
@@ -300,21 +309,21 @@ All configuration is via environment variables (set in `.env` for compose, or
 
 | Variable | Default | Description |
 | -------- | ------- | ----------- |
-| `NATS_URL` | `nats://localhost` | NATS connection URL (compose sets `nats://nats`). |
+| `NATS_URL` | `nats://localhost` | NATS connection URL. Under compose this is hard-coded to `nats://nats` in `docker-compose.yml`, so setting it in `.env` has no effect there. |
 | `PROMETHEUS_PORT` | `8080` | Prometheus `/metrics` HTTP port. |
 | `OTEL_GRPC_PORT` | `4317` | OTLP/gRPC ingest port (compose only). |
 | `OTEL_HTTP_PORT` | `4318` | OTLP/HTTP ingest port (compose only). |
-| `OTELCOL_METRICS_PORT` | `8888` | OTel Collector internal Prometheus `/metrics` port (compose only). |
+| `OTELCOL_METRICS_PORT` | `8888` | Host port mapped to the OTel Collector's Prometheus endpoint (compose only). The collector always binds `:8888` inside its container; this changes only the host side of the mapping. |
 
 ### Backpressure and batching
 
 | Variable | Default | Description |
 | -------- | ------- | ----------- |
-| `FETCH_BATCH_SIZE` | `1024` | Messages requested per `fetch()` call from the JetStream pull consumer; also bounds the in-flight (fetched, not-yet-acked) window. Raise this if you see many small messages and idle-timeout flushes dominating. |
+| `FETCH_BATCH_SIZE` | `1024` | Messages requested per `fetch()` call from the JetStream pull consumer. Raise this if you see many small messages and idle-timeout flushes dominating. It does **not** bound the un-acked window: the server admits `FETCH_BATCH_SIZE + ACK_CHUNK_ROWS` messages in flight (the durable's `max_ack_pending`, 501024 at the defaults), and un-acked messages are redelivered after `ack_wait` (600 s). |
 | `FETCH_MAX_BYTES` | `32MiB` | Byte bound on each fetch chunk, in addition to the message bound: the per-fetch count is adapted (from a running average of observed message sizes) so a chunk's delivery stays under this. It exists because NATS' per-connection MaxPending (64 MiB) is a *byte* limit shared by all three consumers on the one NATS connection — a message-count bound alone cannot keep a chunk of large messages under it, and an oversized chunk triggers a slow-consumer drop and reconnect storm under a backlog. |
 | `FETCH_TIMEOUT_S` | `1.0` | How long a `fetch()` waits for a full chunk before returning what it has (or treating the window as idle). Only bounds idle/tail waits — with a backlog a fetch returns a full chunk immediately, so this does not affect mid-load throughput. |
 | `BATCH_MAX_ROWS` | `300000` | Flush the batch at this many rows. |
-| `BATCH_MAX_BYTES` | `128MiB` | Flush the batch at this many estimated bytes. |
+| `BATCH_MAX_BYTES` | `128MiB` | Flush the batch at this many Arrow bytes (exact — each message contributes its RecordBatch's `nbytes`). |
 | `BATCH_IDLE_TIMEOUT_S` | `1.0` | Flush the batch after this much inactivity (essential for low-rate streams). |
 | `ACK_CHUNK_ROWS` | `500000` | Drain pacing: a flushed batch is appended in sub-batches of at most this many rows, acking each sub-batch as soon as it is durable. This keeps the server-side un-acked window small while a backlog drains, so the drain keeps pace with the append rate. Lower it for a faster drain of a large backlog; raise it for larger, well-aggregated messages. |
 | `SINK_MAX_BATCH_BYTES` | `64MiB` | Bound on each Infino append (Arrow bytes): the sink splits a flushed batch into sub-appends of at most this size. Keep under Infino Cloud's 128 MiB request cap — the SDK re-encodes rows, so wire bytes can exceed the client-side size (413 = split, 503 = retry). |
@@ -340,9 +349,9 @@ Byte-valued variables accept `KiB`/`MiB`/`GiB` suffixes.
 
 There is no data-directory variable: the local database path **is**
 `INFINO_URL` (e.g. `/data/infino`). In compose, `/data` is the `infino-otel`
-named volume (local Infino database only); NATS' JetStream store lives on the
+named volume (local Infino database only); NATS' JetStream queue lives on the
 separate `nats-data` volume. Both survive container restarts and image
-rebuilds. For Infino Cloud, nothing is stored locally.
+rebuilds. For Infino Cloud, only the NATS JetStream queue is stored locally.
 
 ## Monitoring
 
@@ -370,12 +379,12 @@ Key metrics (all carry a `signal` label: `logs` / `metrics` / `traces`):
 | ------ | ---- | ----------- |
 | `infino_otel_flushes_total{trigger}` | counter | Which trigger flushed the batch (`rows` / `bytes` / `idle`). |
 | `infino_otel_batch_rows` | histogram | Rows per flushed batch. |
-| `infino_otel_batch_bytes` | histogram | Estimated bytes per flushed batch. |
+| `infino_otel_batch_bytes` | histogram | Arrow bytes per flushed batch. |
 | `infino_otel_infino_append_duration_seconds` | histogram | Infino append latency. |
 | `infino_otel_infino_rows_appended_total` | counter | Rows written to Infino. |
 | `infino_otel_infino_bytes_appended_total` | counter | Bytes written to Infino. |
 | `infino_otel_infino_retries_total` | counter | Transient 503 retries. |
-| `infino_otel_infino_errors_total{type}` | counter | Errors by type (`503` / `413` / `conflict` / `other`). |
+| `infino_otel_infino_errors_total{type}` | counter | Errors by type (`503` / `413` / `conflict` / `timeout` / `other`). |
 | `infino_otel_sink_consecutive_append_failures` | gauge | Consecutive failed Infino appends (sustained-failure signal; resets to `0` on a successful append). |
 | `infino_otel_messages_received_total` | counter | Messages received from NATS. |
 | `infino_otel_messages_acked_total` | counter | Messages acked (durable write confirmed). |
@@ -404,15 +413,15 @@ one-line-per-sample table of rolling rates — higher resolution than standing
 up a Prometheus + Grafana pipeline:
 
 ```
-TIME  RATE                MSG/S      ROW/S    BYTE/S    ERR/S   PENDING     BACKLOG
---------  --------------  ---------  ---------  --------  -------  --------  ----------
-12:30:48  rcvd (nats)              -           -         -                2           0
-12:30:48  append (infino)          -           -         -         -
-12:30:50  rcvd (nats)           1.0       8.14k   620.19KiB               0           0
-12:30:50  append (infino)              8.14k   620.19KiB      0.0
+    TIME  RATE                  MSG/S      ROW/S    BYTE/S    ERR/S   PENDING     BACKLOG
+--------  ----------------  ---------  ---------  --------  -------  --------  ----------
+14:16:44  rcvd (nats)               -          -         -                  0         0.0
+14:16:44  append (infino)                      -         -        -
+14:16:49  rcvd (nats)             1.8     16.13k     1.72M                  3       467.0
+14:16:49  append (infino)                 16.13k     1.72M      0.0
 ```
 
-- **rcvd (nats)** — what the daemon fetched off JetStream, per second (all signals): **MSG/S** messages dequeued (`infino_otel_messages_received_total`, *not* the OTel Collector's enqueue into NATS, which the daemon never sees; it counts as soon as a message is fetched), plus **ROW/S** / **BYTE/S** rows and estimated bytes decoded off the wire (`infino_otel_rows_received_total` / `infino_otel_bytes_received_total`). **PENDING** is the current un-acked message count (gauge); **BACKLOG** is the messages still in the stream awaiting delivery (`infino_otel_nats_backlog`, summed across signals).
+- **rcvd (nats)** — what the daemon fetched off JetStream, per second (all signals): **MSG/S** messages dequeued (`infino_otel_messages_received_total`, *not* the OTel Collector's enqueue into NATS, which the daemon never sees; it counts as soon as a message is fetched), plus **ROW/S** / **BYTE/S** rows and exact Arrow bytes decoded off the wire (`infino_otel_rows_received_total` / `infino_otel_bytes_received_total`). **PENDING** is the current un-acked message count (gauge); **BACKLOG** is the messages still in the stream awaiting delivery (`infino_otel_nats_backlog`, summed across signals).
 - **append (infino)** — what was durably written to Infino, per second (all signals): **ROW/S** / **BYTE/S** rows and bytes appended, plus **ERR/S** Infino errors.
 - Rates are the delta between samples over the elapsed wall-clock time. The first sample shows `-` for the rate columns (no prior reference).
 
@@ -491,7 +500,7 @@ buckets) are stored as JSON strings in dedicated columns.
 > **This stack is designed for trusted / internal networks only.**
 
 - The OTel Collector's ingest ports (**OTLP/gRPC 4317**, **OTLP/HTTP 4318**)
-  are opened with **no authentication and no ACLs** — any client that can
+  are opened with **no authentication or ACLs** — any client that can
   reach them can write telemetry into your Infino tables.
 - The daemon's Prometheus metrics port (**8080**) is likewise opened with no
   authentication; it exposes pipeline rates, queue depths, and error counters.
@@ -501,21 +510,25 @@ buckets) are stored as JSON strings in dedicated columns.
   reachable from any container on the compose network, and that network has
   no auth by default.
 - The Infino API key travels as the `INFINO_KEY` environment variable (never
-  baked into the image). Keep `.env` (which holds it) private — it is
-  gitignored.
+  baked into the image). Keep `.env` (which holds it) private.
 - If you must expose the OTLP ports beyond a trusted network, put them behind
-  something that authenticates (reverse proxy / service mesh / mTLS) — the
+  an authentication layer (reverse proxy / service mesh / mTLS) — the
   components themselves provide no such controls.
+- If you decide to add TLS to the included OTel Collector, please review
+  the OTel Collector [TLS Documentation](https://github.com/open-telemetry/opentelemetry-collector/blob/main/config/configtls/README.md).
+  The OTel Collector configuration is stored in `otel/otel-collector-config.yaml`
+  and TLS certificates may be mounted by modifying `./docker-compose.yml`.
+  
 
 ## Container details
 
 - **`nats`** — official `nats:2-alpine` image (major-pinned floating tag; no
   minor pin). JetStream enabled, durable store on the `nats-data` volume,
-  static config from `nats/nats-server.conf` (`max_payload: 8MB`).
+  static config from `nats/nats-server.conf` (`max_payload: 32MB`).
   Healthcheck via the 8222 monitoring port (not published).
-- **`infino-otel`** — `python:3.14-slim`. The daemon is PID 1. The image
-  build asserts that protobuf selected the C++ (upb) implementation — a
-  silent pure-Python fallback would cost ~10x on the decode path. The
+- **`infino-otel`** — `python:3.14-slim`. The image
+  build asserts that protobuf selects the C++ (upb) implementation — a
+  pure-Python protobuf implementation  would cost ~10x on the decode path. The
   healthcheck verifies the daemon's `/metrics` endpoint.
 - **`collector`** — custom image built by `otel/Dockerfile.collector` with
   the Collector Builder (ocb): OTLP receivers, batch processor, and the NATS
@@ -529,6 +542,10 @@ buckets) are stored as JSON strings in dedicated columns.
   restarts and JetStream redelivers the un-acked messages.
 
 ## Development
+
+Please review [DESIGN.md](docs/DESIGN.md) for the full architecture, work packages, and
+schema generation details, and [AGENTS.md](AGENTS.md) for a guide to working
+in this codebase.
 
 ```sh
 # Create a venv and install the project + test deps (this also provides the
@@ -562,6 +579,3 @@ NATS_SERVER_URL=nats://127.0.0.1:4223 .venv/bin/python -m pytest tests/ -q
 docker rm -f infino-otel-nats-test
 ```
 
-See [DESIGN.md](docs/DESIGN.md) for the full architecture, work packages, and
-schema generation details, and [AGENTS.md](AGENTS.md) for a guide to working
-in this codebase.

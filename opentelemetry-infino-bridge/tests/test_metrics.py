@@ -39,6 +39,7 @@ class FakeConsumer:
         self.messages_received = 0
         self.messages_acked = 0
         self.decode_errors = 0
+        self.append_timeouts = 0
         self.rows_received = 0
         self.bytes_received = 0
         self._pending = 0
@@ -192,6 +193,32 @@ def test_error_classification(metrics):
     text = _text(metrics)
     assert _counter_value(text, "infino_otel_infino_errors_total",
                           {"signal": "logs", "type": "conflict"}) == 1
+
+
+def test_append_timeouts_counted_as_errors(metrics):
+    """The watchdog's counter reaches errors_total{type="timeout"}.
+
+    The consumer (not the sink) counts these: a hung append never returns, so
+    the sink's error counter stays flat exactly when this is happening.
+    """
+    consumer = FakeConsumer()
+    metrics.register_consumer("metrics", consumer)
+
+    consumer.append_timeouts = 1
+    metrics._sync_all()
+    text = _text(metrics)
+    assert _counter_value(text, "infino_otel_infino_errors_total",
+                          {"signal": "metrics", "type": "timeout"}) == 1
+
+    # Delta accounting: a sync with no new timeout must not re-increment.
+    metrics._sync_all()
+    assert _counter_value(_text(metrics), "infino_otel_infino_errors_total",
+                          {"signal": "metrics", "type": "timeout"}) == 1
+
+    consumer.append_timeouts = 3
+    metrics._sync_all()
+    assert _counter_value(_text(metrics), "infino_otel_infino_errors_total",
+                          {"signal": "metrics", "type": "timeout"}) == 3
 
 
 def test_retries_and_decode_errors(metrics):

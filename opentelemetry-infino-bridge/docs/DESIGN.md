@@ -124,14 +124,16 @@ v1. Appends within a signal are **in-order** (the serial xmit chain, below).
   as an error whose message contains `server returned 503`.
 - **HTTP 413** (permanent — request body over the 128 MiB cap): split the
   batch and retry the halves.
-- **HTTP 409 / `ConflictError`** (concurrent write won the race): re-read and
-  reissue only if still needed; not expected with one writer per table.
+- **HTTP 412 / `ConflictError`** (concurrent write won the race): raised, so
+  the messages stay un-acked and JetStream redelivers; not expected with one
+  writer per table.
 
 **Batch sizing.** One `append` is one atomic commit, so batch size is the
 main ingest-throughput knob. Infino Cloud caps a single request body at
 128 MiB of Arrow data and recommends targeting **≤ 100 MiB per append**. The
-daemon batches by row count *and* by estimated Arrow byte size, splitting a
-batch that would exceed the target before sending.
+daemon batches by row count *and* by exact Arrow byte size
+(`RecordBatch.nbytes`), splitting a batch that would exceed the target
+before sending.
 
 #### Per-signal pipeline and the serial xmit chain
 
@@ -151,7 +153,7 @@ behind it** (a 1-deep FIFO). The consume loop fetches and transcodes the
 *next* chunk while the in-flight batch appends — the overlap that removes the
 old fetch/append sawtooth — while two gates bound work-in-progress:
 
-- a **feed gate** after each batcher `add` call halts the loop the moment the
+- a **feed gate** before each batcher `add` call halts the loop the moment the
   chain is full (in-flight + queued). Gating fetches alone is insufficient:
   one fetch chunk can fire many batcher flushes (a single collector message
   is itself a batch of records), so the gate must sit on the batcher feed.
@@ -290,9 +292,10 @@ loop or spins on a hung connection. The layers:
 
 | Layer | Trigger | Behavior | Bounded by |
 | ----- | ------- | -------- | ---------- |
-| Sink append | `503` (transient) | Exponential backoff `0.5s → 30s`, ≤ 8 tries (~91 s), then raise → not acked | ~91 s per batch, then JetStream redelivery |
+| Sink append | `503` (transient) | Exponential backoff `0.5s → 30s`, ≤ 8 retries (9 attempts, ~91 s), then raise → not acked | ~91 s per batch, then JetStream redelivery |
 | Sink append | `413` (over cap) | Split the batch in half and append the halves | — (finite: a single row is the floor) |
-| Sink append | `409` / `400` (permanent) | Raise → not acked | JetStream redelivery cadence |
+| Sink append | `412` / `400` (permanent) | Raise → not acked | JetStream redelivery cadence |
+| Append watchdog | Append slower than `INFINO_TIMEOUT` (30 s) | Warn (one line, no traceback) → not acked; the append thread is *not* cancelled, so the next batch queues behind it | 30 s per batch, then JetStream redelivery |
 | NATS connection | Lost | Exponential backoff `1s → 30s`, rebind the consumer, respawn the loop | 30 s cap |
 | JetStream | Un-acked message | Redeliver after `ack_wait` (600 s) | **600 s** |
 | Backpressure | Over-delivery | Pull consumer's `max_ack_pending` (501024) | The server will not over-deliver |
@@ -300,11 +303,29 @@ loop or spins on a hung connection. The layers:
 **Poison vs. infrastructure.** A message that cannot be decoded
 (`TranscodeError`) is acked and skipped (counted in `decode_errors`); leaving
 it un-acked would make JetStream redeliver it forever. A message whose rows
-could not be appended — `AppendError`, `TranscodeTimeout`, `WorkerDiedError` —
+could not be appended — a sink append failure (`AppendError` is the declared
+wrapper; the sink re-raises the Infino SDK's own exception types unchanged),
+an append that exceeded `INFINO_TIMEOUT`, `TranscodeTimeout`,
+`WorkerDiedError` —
 is left **un-acked**, so the durable store redelivers it after `ack_wait`. The
 600 s `ack_wait` is the single bound on both the poison-retry cadence and the
 risk of a load-induced duplicate (a shorter value redelivers mid-pipeline and
 doubles rows, so it must stay well above the worst-case fetch→ack time).
+
+**Append watchdog (`INFINO_TIMEOUT`, default 30 s).** The Infino SDK has no
+request timeout, so a connection that goes silent never raises: the signal's
+append executor would stay blocked forever and nothing would be logged. The
+consumer therefore bounds each append *wait* with
+`asyncio.wait_for(..., INFINO_TIMEOUT)` at its single append choke point; on
+expiry it logs one warning line (no traceback — a hung endpoint re-hits this
+every timeout) and treats the append as failed, so the batch stays un-acked
+and shows up as `infino_otel_infino_errors_total{type="timeout"}`. The append
+itself is not cancelled (a running thread cannot be killed), so it keeps the
+executor busy and the next batch queues behind it — one writer per table still
+holds — and the bound covers that queue time too, which means a wedged signal
+stops acking rather than acking rows it never saw confirmed. `0` disables the
+watchdog. If the server did commit the batch and only the response was lost,
+redelivery duplicates those rows: the accepted at-least-once tradeoff.
 
 **Sustained-failure observability.** The sink tracks
 `consecutive_append_failures` per signal (exposed as the
@@ -334,7 +355,7 @@ throttle interaction above):
 **Batch-size histograms** — for bandwidth-delay-product analysis:
 
 * `infino_otel_batch_rows{signal}` — histogram of rows per flushed batch
-* `infino_otel_batch_bytes{signal}` — histogram of estimated bytes per flushed batch
+* `infino_otel_batch_bytes{signal}` — histogram of Arrow bytes per flushed batch
 
 **Infino append latency + volume:**
 
@@ -346,7 +367,7 @@ throttle interaction above):
 **Error / retry:**
 
 * `infino_otel_infino_retries_total{signal}` — counter (transient 503 retries)
-* `infino_otel_infino_errors_total{signal, type}` — counter, `type` ∈ {`503`, `413`, `conflict`, `other`}
+* `infino_otel_infino_errors_total{signal, type}` — counter, `type` ∈ {`503`, `413`, `conflict`, `timeout`, `other`}
 * `infino_otel_sink_consecutive_append_failures{signal}` — gauge (consecutive failed appends; sustained-failure signal, resets to `0` on a successful append)
 
 **Ingest / queue depth** (the backpressure view):
@@ -354,14 +375,14 @@ throttle interaction above):
 * `infino_otel_messages_received_total{signal}` — counter
 * `infino_otel_messages_acked_total{signal}` — counter
 * `infino_otel_rows_received_total{signal}` — counter (rows decoded off the wire, NATS → daemon)
-* `infino_otel_bytes_received_total{signal}` — counter (estimated bytes decoded off the wire)
+* `infino_otel_bytes_received_total{signal}` — counter (exact Arrow bytes decoded off the wire)
 * `infino_otel_pending_messages{signal}` — gauge (current un-acked count; shows the in-flight window in real time)
-* `infino_otel_nats_backlog{signal}` — gauge (messages still in the stream awaiting delivery to this consumer — the upstream queue depth, refreshed from the server each poll tick)
+* `infino_otel_nats_backlog{signal}` — gauge (messages still in the stream awaiting delivery to this consumer — the upstream queue depth, refreshed from the server at most once per `BACKLOG_REFRESH_S`)
 * `infino_otel_nats_ack_pending{signal}` — gauge (fetched but not yet acked, as seen by the server; should track the in-flight window, bounded by `max_ack_pending`)
 * `infino_otel_decode_errors_total{signal}` — counter (bad proto / unknown signal)
 
 The `rows_received` / `bytes_received` counters let the operator compare rows
-in (decoded off NATS) against rows out (`infino_rows_appended_total`) 1:1 to
+in (decoded off NATS) against rows out (`infino_otel_infino_rows_appended_total`) 1:1 to
 spot rows dropped between dequeue and the durable write.
 
 The `pending_messages` gauge plus `flushes_total{trigger=idle}` give the
@@ -383,7 +404,7 @@ fetched or compiled: the installed package *is* the source of truth.
 
 A helper script, `tools/generate_schemas.py`:
 
-1. Imports `opentelemetry_proto.{logs,metrics,trace}.v1.*_pb2` (already a
+1. Imports `opentelemetry.proto.{logs,metrics,trace}.v1.*_pb2` (already a
    runtime dependency for decoding).
 2. Walks the `DESCRIPTOR` for each signal's record type (`LogRecord`,
    `Metric`, `Span`).
@@ -496,10 +517,10 @@ collector     otel/Dockerfile.collector (ocb)   OTLP in → NATS out
 ```
 
 Startup ordering is enforced by healthcheck dependencies: `nats` must be
-healthy before `infino-otel` starts (the daemon connects at boot), and the
-`collector` must be healthy before `collector` starts — the daemon is what
+healthy before `infino-otel` starts (the daemon connects at boot), and
+`infino-otel` must be healthy before `collector` starts — the daemon is what
 creates `otel-stream`, and a JetStream publish before the stream exists
-would fail.
+would fail (the collector also waits on `nats`).
 
 ### `nats` — NATS JetStream (official image)
 
@@ -508,9 +529,9 @@ would fail.
 - JetStream enabled; durable store on the `nats-data` named volume
   (`store_dir: /data/jetstream`).
 - Static config `nats/nats-server.conf` (mounted read-only, no templating):
-  `max_payload: 8MB` (the OTel exporter publishes whole export batches as
+  `max_payload: 32MB` (the OTel exporter publishes whole export batches as
   single messages, which exceed the 1 MB default under load; the daemon's
-  `FETCH_MAX_BYTES` bound assumes 8 MiB-class messages) plus the JetStream
+  `FETCH_MAX_BYTES` bound assumes 32 MiB-class messages) plus the JetStream
   store dir. No stream or consumer definitions — the daemon creates the
   stream itself.
 - Healthcheck via the 8222 monitoring port (`/healthz`); the monitoring port
@@ -534,7 +555,8 @@ would fail.
 - `infino-otel-stat` (the vmstat-style realtime monitor) is installed in the
   image (`tools/infino-otel-stat` copied to `/usr/local/bin`; stdlib-only),
   so it works in-container without a host port mapping.
-  `tools/verify_infino.py` (row-count readback) is copied to `/app/tools/`
+  `tools/verify_infino.py` (row-count readback) and `tools/e2e_check.py`
+  (boundary counters for `run_loss_test.sh`) are copied to `/app/tools/`
   for in-container lossless verification.
 - The `/data` named volume holds the local-path Infino database (E2E only).
 - The Infino connection env vars are deliberately **not** baked into the
@@ -545,8 +567,8 @@ would fail.
 ### `collector` — custom OTel Collector (ocb)
 
 - Built by `otel/Dockerfile.collector` with the Collector Builder (ocb):
-  the NATS exporter + receiver (compiled in — they are not in any public
-  distribution) plus OTLP receivers and the batch processor. The binary is
+  the NATS exporter (compiled in — it is not in any public distribution)
+  plus the stock OTLP receiver and the batch processor. The binary is
   built fully static (no libc) and runs in a distroless/static base.
 - First build compiles Go (~1–2 min); subsequent builds are cached.
 - The NATS exporter is configured in `otel/otel-collector-config.yaml`
@@ -573,16 +595,16 @@ annotated list:
 | `INFINO_URL` | — (**required**) | Infino database URL. Cloud: `https://api.platform.infino.ws`. Local: a path like `/data/infino`. |
 | `INFINO_KEY` | — | Infino API key (required for Cloud). |
 | `INFINO_DATABASE` | — | Database name, appended to `INFINO_URL` if the URL has no path. Created at startup if missing. |
-| `INFINO_TIMEOUT` | — | Timeout (seconds) for Infino operations. |
+| `INFINO_TIMEOUT` | `30` | **Append watchdog**, seconds: an Infino append slower than this is treated as failed (warn, do not ack → redelivery). Bounds a hung connection; the Infino SDK exposes no request timeout. `0` disables it. See "Retry and backoff". |
 | `LOGS_TABLE` | `otel_logs` | Table for OTel logs (created if missing). |
 | `METRICS_TABLE` | `otel_metrics` | Table for OTel metrics (created if missing). |
 | `TRACES_TABLE` | `otel_traces` | Table for OTel traces (created if missing). |
-| `NATS_URL` | `nats://localhost` | NATS connection URL (compose sets `nats://nats`, the service name). |
-| `FETCH_BATCH_SIZE` | `1024` | Messages requested per `fetch()` call; base of the in-flight window bound. |
+| `NATS_URL` | `nats://localhost` | NATS connection URL. Compose hard-codes `nats://nats` (the service name) in the daemon's env block, so `.env` does not change it there. |
+| `FETCH_BATCH_SIZE` | `1024` | Messages requested per `fetch()` call. The un-acked window is bounded separately by the durable's `max_ack_pending` = `FETCH_BATCH_SIZE + ACK_CHUNK_ROWS`. |
 | `FETCH_MAX_BYTES` | `32MiB` | Byte bound on each fetch chunk (per-fetch count adapted from a running size estimate). |
 | `FETCH_TIMEOUT_S` | `1.0` | How long a `fetch()` waits for a full chunk; only bounds idle/tail waits. |
 | `BATCH_MAX_ROWS` | `300000` | Flush the batch at this many rows. |
-| `BATCH_MAX_BYTES` | `128MiB` | Flush the batch at this many estimated bytes. |
+| `BATCH_MAX_BYTES` | `128MiB` | Flush the batch at this many Arrow bytes (exact: RecordBatch `nbytes`). |
 | `BATCH_IDLE_TIMEOUT_S` | `1.0` | Flush the batch after this much inactivity. |
 | `ACK_CHUNK_ROWS` | `500000` | Append+ack sub-batch size for drain pacing. |
 | `SINK_MAX_BATCH_BYTES` | `64MiB` | Bound on each Infino append (Arrow bytes); the sink splits a flushed batch into sub-appends of at most this size. Keep under Infino Cloud's 128 MiB request cap. |
@@ -594,8 +616,9 @@ annotated list:
 | `TRANSCODE_WORKERS` | `4` | Forked decode/transform worker processes. `0` = in-process backend (debugging). |
 
 Byte-valued variables accept `KiB`/`MiB`/`GiB` suffixes. Compose-only host
-port variables: `PROMETHEUS_PORT`, `OTEL_GRPC_PORT` (4317), `OTEL_HTTP_PORT`
-(4318).
+port variables: `PROMETHEUS_PORT` (8080, mapped to the same container port),
+`OTEL_GRPC_PORT` (4317), `OTEL_HTTP_PORT` (4318), and `OTELCOL_METRICS_PORT`
+(the host side of the mapping to the collector's fixed internal `:8888`).
 
 ## Directory structure
 
@@ -611,7 +634,7 @@ infino-otel/
 ├── docker-compose.yml            # E2E: nats + infino-otel + collector
 ├── healthcheck.py                # Dockerfile HEALTHCHECK: daemon /metrics
 ├── nats/
-│   └── nats-server.conf          # static NATS config (max_payload 8MB, JetStream /data/jetstream)
+│   └── nats-server.conf          # static NATS config (max_payload 32MB, JetStream /data/jetstream)
 ├── otel/
 │   ├── Dockerfile.collector      # ocb build: OTLP receiver + NATS exporter + batch
 │   ├── builder-config.yaml       # ocb manifest (published natsexporter v0.2.0)
@@ -636,8 +659,12 @@ infino-otel/
 │   └── main.py                   # asyncio entrypoint: wire consumers → sinks, /metrics
 ├── tools/
 │   ├── infino-otel-stat          # vmstat-style /metrics monitor (stdlib-only; in the image)
-│   ├── gen_otel_stream.sh        # telemetrygen: generate logs|metrics|traces|all
+│   ├── gen_otel_stream.sh        # telemetrygen: generate logs|metrics|traces|all (-h for options)
 │   ├── verify_infino.py          # row-count readback of the Infino tables (in the image)
+│   ├── e2e_check.py              # end-to-end boundary counters (in the image)
+│   ├── run_tests.sh              # dev: pytest, [fast|full] (full = zero skips, starts throwaway NATS)
+│   ├── run_loss_test.sh          # dev: iterative loss test harness
+│   ├── drop_otel_test_db.py      # dev: drop the otel-test database only
 │   ├── generate_schemas.py       # proto reflection → schemas/*.py (run in dev)
 │   └── inspect_stream.py         # dev: inspect JetStream stream/consumer state
 └── tests/

@@ -33,6 +33,10 @@
 INFINO_URL=https://api.platform.infino.ws
 INFINO_KEY=
 INFINO_DATABASE=
+# Append watchdog, in seconds (default 30). An Infino append slower than this
+# is treated as failed: one warning in the log, the batch is NOT acked, and
+# NATS redelivers it. Bounds a hung connection (the Infino SDK has no request
+# timeout of its own). 0 disables the watchdog.
 # INFINO_TIMEOUT=30
 
 # --- Tables (created if missing) ------------------------------------------

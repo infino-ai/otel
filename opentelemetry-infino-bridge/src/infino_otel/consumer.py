@@ -51,6 +51,22 @@ arriving all at once at the end of the batch, so the server-side un-acked
 window (capped at ``max_ack_pending = fetch_batch_size + ack_chunk_rows``)
 stays small and the backlog drains in step with the append rate.
 
+**Append watchdog (``INFINO_TIMEOUT``).** The Infino SDK exposes no request
+timeout, so an append whose connection goes silent never raises: it would
+block that signal's single-thread append executor forever, with nothing
+logged, and the xmit chain would stall silently. Every append is therefore
+wrapped in ``asyncio.wait_for(..., timeout=append_timeout_s)`` at the one
+choke point all appends pass through (:meth:`SignalConsumer._on_batch`). A
+timeout is handled exactly like an append failure: warn (one line, no
+traceback), do **not** ack, and let JetStream redeliver after ``ack_wait``.
+The abandoned append is not cancelled — a running thread cannot be killed — so
+it keeps going and the executor stays serial: the next batch queues behind it
+and one-writer-per-table still holds. If the server did commit the batch but
+the response was lost, redelivery writes duplicate rows; that is the accepted
+at-least-once tradeoff, never a reason to ack sooner. The bound covers the
+whole wait — including time queued behind a slow append — so a wedged signal
+stops acking rather than acking rows it never saw confirmed.
+
 **Processing model (overlap, with a 1-deep WIP bound).**
 Decode+transform and the Infino append run on the consumer's
 :class:`~infino_otel.backend.Backend` (in-process worker threads, or the
@@ -64,7 +80,7 @@ Flushed batches flow through a **serial xmit chain**: at most one batch is
 being appended (in-flight) plus at most one more queued behind it
 (1-deep FIFO). The consume loop fetches and transcodes the *next* chunk
 while the in-flight batch appends — the overlap that removes the old
-fetch/append sawtooth — but a feed gate after each
+fetch/append sawtooth — but a feed gate before each
 :meth:`~infino_otel.batcher.Batcher.add` call halts the loop the moment the
 chain is full (in-flight + queued), and a top-of-loop gate blocks new
 fetches the same way. Per-signal client-side WIP is therefore bounded to
@@ -170,6 +186,7 @@ class SignalConsumer:
         batch_max_rows: int = 10_000,
         batch_max_bytes: int = 32 * 1024 * 1024,
         ack_chunk_rows: int = 50,
+        append_timeout_s: float | None = None,
         transcode_chunk_size: int = 32,
         batch_idle_timeout_s: float = 1.0,
         poll_interval_s: float = 0.1,
@@ -216,6 +233,10 @@ class SignalConsumer:
         # un-acked window drains in step with the append rate. See the module
         # docstring ("Ack pacing").
         self._ack_chunk_rows = ack_chunk_rows
+        # Watchdog on one backend.append() (see the module docstring, "Append
+        # watchdog"). None disables it. Enforced in _on_batch, the only path
+        # to an append, so it covers every backend implementation.
+        self._append_timeout_s = append_timeout_s
         # Messages grouped per backend.transcode_batch call: keeps the
         # event loop's dispatch cost O(groups) instead of O(messages) —
         # per-message dispatch was the serial intake limit (2026-09
@@ -233,6 +254,10 @@ class SignalConsumer:
         self.messages_received = 0
         self.messages_acked = 0
         self.decode_errors = 0
+        # Appends that exceeded append_timeout_s (treated as failures: their
+        # messages stay un-acked). Counted separately from sink errors so a
+        # hung connection is visible even though the sink never returns.
+        self.append_timeouts = 0
         # Rows/bytes decoded off the wire (before batching). Compared 1:1
         # against rows_appended/bytes_appended to spot rows dropped between
         # NATS-dequeue and durable Infino write.
@@ -1080,7 +1105,21 @@ class SignalConsumer:
             # Assemble the sub-batch's rows into one Table (one append unit).
             table = pa.Table.from_batches(chunk_batches)
             try:
-                await self._backend.append(self.signal, table)
+                await self._append_with_watchdog(table)
+            except asyncio.TimeoutError:
+                # The watchdog fired: no response was observed, so this is a
+                # failed append — do NOT ack (the rows may or may not have
+                # landed; see the module docstring, "Append watchdog"). Warn
+                # rather than log a traceback: a hung endpoint re-hits this
+                # every append_timeout_s per signal, so the detail would be
+                # repetitive noise, and the retry policy is unchanged.
+                self.append_timeouts += 1
+                logger.warning(
+                    "consumer[%s] append timed out after %gs for %d rows; leaving %d msgs un-acked for redelivery",
+                    self.signal, self._append_timeout_s, table.num_rows,
+                    len(chunk_msgs),
+                )
+                return
             except Exception as e:
                 # Append failed: do NOT ack. The messages stay un-acked
                 # so JetStream redelivers them (at-least-once). Log for
@@ -1096,6 +1135,24 @@ class SignalConsumer:
             # durable at this point; the next append is queued behind it in
             # the backend (serial per table by construction).
             await self._ack_messages(chunk_msgs)
+
+    async def _append_with_watchdog(self, table: pa.Table) -> None:
+        """Append one table, capping the wait at ``append_timeout_s``.
+
+        The Infino SDK exposes no request timeout, so a connection that goes
+        silent never raises: the append executor thread would block forever
+        and nothing would be logged. ``wait_for`` bounds the *wait* only — on
+        expiry it cancels our awaitable, but the append thread keeps running
+        (a thread cannot be killed), so the append executor stays serial and
+        the next batch queues behind it (one writer per table is preserved).
+        Raises ``asyncio.TimeoutError`` on expiry; ``_on_batch`` turns that
+        into a warning + no ack. Disabled when ``append_timeout_s`` is None.
+        """
+        append = self._backend.append(self.signal, table)
+        if self._append_timeout_s is None:
+            await append
+        else:
+            await asyncio.wait_for(append, timeout=self._append_timeout_s)
 
     async def _ack_messages(self, messages: list) -> None:
         """Ack a group of messages (already durably appended), per-message.

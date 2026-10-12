@@ -15,9 +15,11 @@ Flow:
     -> assert each input record round-trips to the expected row
     -> SIGTERM the daemon (graceful shutdown) and confirm it exits cleanly
 
-Run with the NATS test container up:
-    docker run -d --name nats-test -p 4222:4222 nats:2.10-alpine -js
-    NATS_SERVER_URL=nats://127.0.0.1:4222 .venv/bin/python tests/smoke_main.py
+Run with a throwaway NATS up on 4223 (never the live stack's server: this
+script purges its ``otel-stream``):
+    docker run -d --name infino-otel-nats-test -p 4223:4222 nats:2-alpine -js
+    NATS_SERVER_URL=nats://127.0.0.1:4223 .venv/bin/python tests/smoke_main.py
+    docker rm -f infino-otel-nats-test
 """
 from __future__ import annotations
 

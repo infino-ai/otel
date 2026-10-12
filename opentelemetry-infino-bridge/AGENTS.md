@@ -25,12 +25,17 @@ Source: [`infino-ai/solutions` → `opentelemetry-infino-bridge/`](https://githu
   unset). Exit code is pytest's, so it chains (`run_tests.sh full && ...`).
   pytest `asyncio_mode=auto` is set in `pyproject.toml`.
 - **NATS-gated tests** (`test_consumer.py`, the NATS test in
-  `test_consumer_xmit.py`, `smoke_main.py`) auto-skip unless `nats-server` is
+  `test_consumer_xmit.py`) auto-skip unless `nats-server` is
   on PATH or `NATS_SERVER_URL` is set. Manual pattern (without the script) —
   a throwaway server on 4223: `docker run -d --name infino-otel-nats-test
   -p 4223:4222 nats:2-alpine -js`, then `NATS_SERVER_URL=nats://127.0.0.1:4223
-  .venv/bin/python -m pytest tests/ -q`, then `docker rm -f`. The tests
+  .venv/bin/python -m pytest tests/ -q`, then `docker rm -f
+  infino-otel-nats-test`. The tests
   purge that server's `otel-stream` — never point at the live stack's NATS.
+- `tests/smoke_main.py` is a **manual** end-to-end script, not a pytest test
+  (the filename does not match `test_*.py`, so pytest never collects or skips
+  it). Run it against the throwaway server:
+  `NATS_SERVER_URL=nats://127.0.0.1:4223 .venv/bin/python tests/smoke_main.py`.
 - Forking in pytest emits a `DeprecationWarning: multi-threaded fork`
   (harmless: production forks before any thread exists, see invariant 7).
   It is suppressed in `tests/test_backend_fork.py` via a module-scoped
@@ -39,7 +44,8 @@ Source: [`infino-ai/solutions` → `opentelemetry-infino-bridge/`](https://githu
 - Full stack: `docker compose up -d --build`; generate load with
   `tools/gen_otel_stream.sh -s SIGNAL -c COUNT -r RATE` (run with `-h`
   for all options); monitor with `python3 tools/infino-otel-stat` on the
-  host (or `infino-otel-stat` inside the image, via the 8080 port mapping).
+  host (or `infino-otel-stat` inside the image, where it reads the daemon's
+  `localhost:8080` directly — no port mapping needed).
 - **Do not start load tests or rebuild/restart the compose stack unless the
   user asks** — they frequently run their own against the live stack.
 
@@ -60,14 +66,15 @@ Source: [`infino-ai/solutions` → `opentelemetry-infino-bridge/`](https://githu
    executor / serial xmit chain). Do not introduce concurrent appends to the
    same table.
 4. **Serial xmit chain, 1-deep WIP.** Flushed batches flow through at most
-   one in-flight + one queued batch, gated by a feed gate (after each
+   one in-flight + one queued batch, gated by a feed gate (before each
    batcher `add`) *and* a top-of-loop gate (before fetch). Per-signal
    client WIP ≤ 1 fetch chunk (≤ `FETCH_MAX_BYTES`) + 2 × `BATCH_MAX_BYTES`
    + the batcher's in-progress buffer. A new fetch chunk can fire many
    batcher flushes, so gating fetches alone does **not** bound the chain —
    the feed gate is load-bearing.
 5. **Durable config: `max_ack_pending = FETCH_BATCH_SIZE + ACK_CHUNK_ROWS`
-   (501024 at defaults) and `ack_wait = ACK_WAIT_S` (600 s).** Changing
+   (501024 at defaults) and `ack_wait = ACK_WAIT_S` (600 s).** `ACK_WAIT_S` is
+   a code constant in `consumer.py`, not an env var. Changing
    `FETCH_BATCH_SIZE`, `ACK_CHUNK_ROWS`, or `ACK_WAIT_S` changes the desired
    durable config; the consumer detects the mismatch and **recreates the
    durable**, which redelivers the un-acked in-flight window once. That is
@@ -89,6 +96,14 @@ Source: [`infino-ai/solutions` → `opentelemetry-infino-bridge/`](https://githu
 9. **Infino 503s are transient** (message contains `server returned 503`) →
    retry with backoff. **413s are permanent** for that batch → split it.
    412/ConflictError is not expected with one writer per table.
+10. **The append watchdog is not a license to ack.** An append slower than
+    `INFINO_TIMEOUT` (30 s, enforced by `asyncio.wait_for` in
+    `consumer._append_with_watchdog`) is a *failure*: warn (one line, no
+    traceback) and leave the messages un-acked. The append thread is never
+    cancelled, so the executor stays serial (invariant 3) and the next batch
+    queues behind it — which also counts against the timeout. Enforce the
+    timeout only at the consumer's single append choke point; the sink is sync
+    and has no timeout of its own.
 
 ## Verification (ground truth)
 
@@ -116,10 +131,12 @@ Source: [`infino-ai/solutions` → `opentelemetry-infino-bridge/`](https://githu
   integration tests that `fast` skips — that coverage is how config and
   consumer regressions are caught before they reach the live stack.
 - **`.env` is private** (credentials). Never read, print, or commit it;
-  `env-example` is the safe template. Config is read in exactly one place:
+  `env-example` is the safe template. *Daemon* config is read in exactly one
+  place:
   `src/infino_otel/config.py` — add new env vars there, with a default, and
   mirror them in `docker-compose.yml` / `env-example` / `Dockerfile` if they
-  are operator-facing.
+  are operator-facing. (The standalone scripts in `tools/` read their own env
+  vars; they are not part of the daemon package.)
 - **Image pins are major-version only, deliberately** (`nats:2-alpine`,
   `python:3.14-slim`). Do not add minor/patch pins to the Dockerfiles; they
   fall behind.
@@ -131,6 +148,8 @@ Source: [`infino-ai/solutions` → `opentelemetry-infino-bridge/`](https://githu
   once the code they describe is tested and locked in. Keep them in sync
   with `config.py` for every env var.
 - New tunables get an env var with a sensible default (not a code constant).
+  The one exception is `ACK_WAIT_S`: it is durable-config-coupled (invariant
+  5) and deliberately not operator-tunable.
 - Prefer tests between each step over big-bang validation; the
   fake-sink / fake-table patterns in `tests/` exist for exactly this.
 
@@ -148,13 +167,17 @@ src/infino_otel/
   transform/      records → flat rows (per signal)
   schemas/        generated pyarrow schemas (tools/generate_schemas.py)
   metrics.py      prometheus metrics
-nats/nats-server.conf      static NATS config (max_payload 8MB, /data/jetstream)
+nats/nats-server.conf      static NATS config (max_payload 32MB, /data/jetstream)
+healthcheck.py             container healthcheck for the daemon (hits /metrics)
 otel/                          collector image (ocb)
 tools/                         operator tools: infino-otel-stat (in the image),
                                gen_otel_stream.sh, verify_infino.py (in the
-                               image); dev: run_tests.sh, generate_schemas.py,
+                               image), e2e_check.py (in the image);
+                               dev/e2e: run_tests.sh, run_loss_test.sh,
+                               drop_otel_test_db.py, generate_schemas.py,
                                inspect_stream.py
-tests/                         pytest suite; NATS-gated tests auto-skip
+tests/                         pytest suite; NATS-gated tests auto-skip,
+                               smoke_main.py is a manual script
 ```
 
 Module docstrings in `consumer.py`, `backend.py`, and `main.py` document the

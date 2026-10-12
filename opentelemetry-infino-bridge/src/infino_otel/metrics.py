@@ -19,7 +19,7 @@ Metrics exposed (see DESIGN.md "Metrics endpoint"):
 - ``infino_otel_infino_bytes_appended_total{signal}`` — counter
 - ``infino_otel_infino_appends_total{signal}`` — counter
 - ``infino_otel_infino_retries_total{signal}`` — counter
-- ``infino_otel_infino_errors_total{signal, type}`` — counter, type ∈ {503, 413, conflict, other}
+- ``infino_otel_infino_errors_total{signal, type}`` — counter, type ∈ {503, 413, conflict, timeout, other}
 - ``infino_otel_messages_received_total{signal}`` — counter
 - ``infino_otel_messages_acked_total{signal}`` — counter
 - ``infino_otel_rows_received_total{signal}`` — counter
@@ -56,7 +56,7 @@ _DEFAULT_REGISTRY = CollectorRegistry()
 
 SIGNALS = ("logs", "metrics", "traces")
 TRIGGERS = ("rows", "bytes", "idle")
-ERROR_TYPES = ("503", "413", "conflict", "other")
+ERROR_TYPES = ("503", "413", "conflict", "timeout", "other")
 
 # Histogram buckets.
 BATCH_ROWS_BUCKETS = (1, 10, 50, 100, 500, 1_000, 5_000, 10_000, 50_000)
@@ -120,7 +120,7 @@ class Metrics:
         self._batch_rows = {sig: _batch_rows.labels(signal=sig) for sig in SIGNALS}
         _batch_bytes = Histogram(
             "infino_otel_batch_bytes",
-            "Estimated bytes per flushed batch",
+            "Arrow bytes per flushed batch",
             ["signal"],
             buckets=BATCH_BYTES_BUCKETS,
             registry=self._registry,
@@ -211,7 +211,7 @@ class Metrics:
         }
         _bytes_received = Counter(
             "infino_otel_bytes_received_total",
-            "Estimated bytes decoded off the wire (NATS → daemon)",
+            "Exact Arrow bytes decoded off the wire (NATS → daemon)",
             ["signal"],
             registry=self._registry,
         )
@@ -274,6 +274,7 @@ class Metrics:
                 "rows_appended": 0, "bytes_appended": 0, "batches_appended": 0,
                 "retries": 0, "errors": 0,
                 "messages_received": 0, "messages_acked": 0, "decode_errors": 0,
+                "append_timeouts": 0,
                 "rows_received": 0, "bytes_received": 0,
             }
             for sig in SIGNALS
@@ -367,6 +368,12 @@ class Metrics:
         err_delta = ss.errors - last["errors"]
         if err_delta > 0:
             self._errors[sig][self._classify_error(ss.last_error)].inc(err_delta)
+        # Append watchdog firings are counted by the consumer, not the sink:
+        # a hung append never returns, so the sink's own error counter stays
+        # flat exactly when this error is happening.
+        timeout_delta = consumer.append_timeouts - last["append_timeouts"]
+        if timeout_delta > 0:
+            self._errors[sig]["timeout"].inc(timeout_delta)
         # Append latency: observe the sink's most recent duration once per
         # newly completed append. The sink retains only the last duration, so
         # a sync that spans several appends observes the newest of them;
@@ -391,6 +398,7 @@ class Metrics:
         last["messages_received"] = consumer.messages_received
         last["messages_acked"] = consumer.messages_acked
         last["decode_errors"] = consumer.decode_errors
+        last["append_timeouts"] = consumer.append_timeouts
         last["rows_received"] = consumer.rows_received
         last["bytes_received"] = consumer.bytes_received
 

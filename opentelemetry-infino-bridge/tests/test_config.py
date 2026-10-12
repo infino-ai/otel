@@ -45,7 +45,7 @@ def test_defaults():
     assert cfg.infino_url == "https://host/db"
     assert cfg.infino_key is None
     assert cfg.infino_database is None
-    assert cfg.infino_timeout is None
+    assert cfg.infino_timeout == 30.0
     assert cfg.logs_table == "otel_logs"
     assert cfg.metrics_table == "otel_metrics"
     assert cfg.traces_table == "otel_traces"
@@ -126,6 +126,22 @@ def test_infino_timeout_parsing(monkeypatch):
     monkeypatch.setenv("INFINO_TIMEOUT", "30.5")
     cfg = load_config()
     assert cfg.infino_timeout == 30.5
+
+
+@pytest.mark.parametrize("raw", ["0", "0.0", "-1"])
+def test_infino_timeout_zero_disables_watchdog(monkeypatch, raw):
+    """<= 0 means "no watchdog" (None), not "timeout of zero"."""
+    monkeypatch.setenv("INFINO_URL", "https://host/db")
+    monkeypatch.setenv("INFINO_TIMEOUT", raw)
+    cfg = load_config()
+    assert cfg.infino_timeout is None
+
+
+def test_infino_timeout_empty_uses_default(monkeypatch):
+    monkeypatch.setenv("INFINO_URL", "https://host/db")
+    monkeypatch.setenv("INFINO_TIMEOUT", "")
+    cfg = load_config()
+    assert cfg.infino_timeout == 30.0
 
 
 def test_empty_string_treated_as_unset(monkeypatch):

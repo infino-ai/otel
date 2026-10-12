@@ -12,7 +12,7 @@ Key behaviors:
   128 MiB request cap).
 - **Retry**: transient 503 errors (cold start, burst shedding) are retried
   with exponential backoff. 413 (over cap) is handled by splitting the batch.
-  409/ConflictError (concurrent write) is not expected with one writer per
+  412/ConflictError (concurrent write) is not expected with one writer per
   table but is surfaced clearly.
 - **Synchronous**: ``append`` is a blocking call. The backend runs it in a
   thread (or in the forked append worker) to keep the NATS event loop

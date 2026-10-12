@@ -47,6 +47,12 @@ columns. If a counter decreases between samples (the daemon restarted, so
 every counter dropped to zero), the affected line shows ``reset`` instead of
 a rate; the next sample deltas from the new baseline as usual.
 
+Columns are always aligned: the header, the dashed rule, and every data row are
+placed by one printf format string built from the single ``COLUMNS`` table, and
+each cell is clamped to its column width before being placed. Byte rates use
+K/M/G multipliers (powers of 1024) with no trailing ``B`` -- the column header
+already says BYTE/S.
+
 Usage:
     tools/infino-otel-stat [--interval N] [--url URL] [--count N]
     python3 tools/infino-otel-stat [--interval N] [--url URL] [--count N]
@@ -85,6 +91,50 @@ PENDING_METRIC = "infino_otel_pending_messages"
 BACKLOG_METRIC = "infino_otel_nats_backlog"
 
 
+# --- Table layout -----------------------------------------------------------
+# The header, the dashed rule, and every data row are placed by one printf
+# format string (LINE_FMT) derived from this table, so the columns cannot drift
+# apart however wide a value happens to render. (Per-row hand-tuned widths were
+# how they drifted: one cell wider than its field pushes everything after it.)
+# RATE is 16 wide because the longest label, "append (infino)", is 15.
+# Each entry: (header, alignment, width).
+COLUMNS: tuple[tuple[str, str, int], ...] = (
+    ("TIME", ">", 8),
+    ("RATE", "<", 16),
+    ("MSG/S", ">", 9),
+    ("ROW/S", ">", 9),
+    ("BYTE/S", ">", 8),
+    ("ERR/S", ">", 7),
+    ("PENDING", ">", 8),
+    ("BACKLOG", ">", 10),
+)
+COL_SEP = "  "
+
+
+def _spec(align: str, width: int) -> str:
+    """printf conversion for a column: right-justified unless ``align`` is '<'."""
+    return f"%-{width}s" if align == "<" else f"%{width}s"
+
+
+LINE_FMT = COL_SEP.join(_spec(align, width) for _, align, width in COLUMNS)
+
+
+def _fit(text: str, width: int) -> str:
+    """Clamp a rendered cell to its column width, marking a cut with '>'.
+
+    Justification is LINE_FMT's job; this only guarantees the cell cannot
+    overflow, which is what would break the alignment of later columns.
+    """
+    return text if len(text) <= width else text[: width - 1] + ">"
+
+
+def _row(*cells: str) -> str:
+    """Render one table line from one pre-formatted cell per column."""
+    return LINE_FMT % tuple(
+        _fit(cell, width) for cell, (_, _, width) in zip(cells, COLUMNS)
+    )
+
+
 def _fetch(url: str) -> str:
     """Fetch and return the /metrics body as text."""
     with urllib.request.urlopen(url, timeout=REQUEST_TIMEOUT) as r:
@@ -118,23 +168,27 @@ def _read(url: str) -> dict:
 
 
 def _fmt_rate(value: float | None) -> str:
+    """Rate of counts (messages/rows/errors). ``k``/``M`` are decimal."""
     if value is None:
         return "-"
     if value >= 1_000_000:
-        return f"{value / 1_000_000:.2f}M"
+        return "%.2fM" % (value / 1_000_000)
     if value >= 1_000:
-        return f"{value / 1_000:.2f}k"
-    return f"{value:.1f}"
+        return "%.2fk" % (value / 1_000)
+    return "%.1f" % value
 
 
 def _fmt_bytes(value: float | None) -> str:
+    """Byte rate with a K/M/G multiplier (powers of 1024).
+
+    No trailing 'B': the column header already says BYTE/S, so it is redundant.
+    """
     if value is None:
         return "-"
-    if value >= 1024**2:
-        return f"{value / 1024**2:.2f}MiB"
-    if value >= 1024:
-        return f"{value / 1024:.2f}KiB"
-    return f"{value:.0f}B"
+    for unit, size in (("G", 1024**3), ("M", 1024**2), ("K", 1024)):
+        if value >= size:
+            return "%.2f%s" % (value / size, unit)
+    return "%.0f" % value
 
 
 def _rates(cur: dict, prev: dict | None, now: float, prev_t: float | None) -> dict:
@@ -186,14 +240,10 @@ def _print_header() -> None:
     # Paired-row layout (vmstat/iostat idiom): each sample prints two lines,
     # ``rcvd (nats)`` and ``append (infino)``, sharing the same columns so the
     # NATS-dequeue rate and the Infino-append rate can be compared 1:1.
-    print(
-        f"{'TIME':>8}  {'RATE':<14}  {'MSG/S':>9}  {'ROW/S':>9}  "
-        f"{'BYTE/S':>8}  {'ERR/S':>7}  {'PENDING':>8}  {'BACKLOG':>10}"
-    )
-    print(
-        f"{'-' * 8}  {'-' * 14}  {'-' * 9}  {'-' * 9}  "
-        f"{'-' * 8}  {'-' * 7}  {'-' * 8}  {'-' * 10}"
-    )
+    # Header and rule come from the same LINE_FMT as the data rows, so they
+    # land on the same columns by construction.
+    print(LINE_FMT % tuple(header for header, _, _ in COLUMNS))
+    print(LINE_FMT % tuple("-" * width for _, _, width in COLUMNS))
 
 
 def _print_row(now: float, cur: dict, prev: dict | None, prev_t: float | None) -> None:
@@ -212,19 +262,27 @@ def _print_row(now: float, cur: dict, prev: dict | None, prev_t: float | None) -
     # rows durably written to Infino, so the two lines compare 1:1. On a
     # counter reset the rate columns are replaced by a ``reset`` marker
     # (gauges are unaffected and still shown).
-    print(
-        f"{ts:>8}  {'rcvd (nats)':<14}  {rate_cell(r['msg_s'], r['rcvd_reset']):>9}  "
-        f"{rate_cell(r['rows_rcvd_s'], r['rcvd_reset']):>9}  "
-        f"{bytes_cell(r['bytes_rcvd_s'], r['rcvd_reset']):>8}  "
-        f"{'':>7}  {int(cur['pending']):>8}  {_fmt_rate(cur['backlog']):>10}"
-    )
+    print(_row(
+        ts,
+        "rcvd (nats)",
+        rate_cell(r["msg_s"], r["rcvd_reset"]),
+        rate_cell(r["rows_rcvd_s"], r["rcvd_reset"]),
+        bytes_cell(r["bytes_rcvd_s"], r["rcvd_reset"]),
+        "",  # errors are Infino-side; only the append row has a rate for them
+        "%d" % int(cur["pending"]),
+        _fmt_rate(cur["backlog"]),
+    ))
     # append (infino): rows/bytes durably written + Infino error rate.
-    print(
-        f"{ts:>8}  {'append (infino)':<14}  {'':>9}  "
-        f"{rate_cell(r['rows_s'], r['append_reset']):>9}  "
-        f"{bytes_cell(r['bytes_s'], r['append_reset']):>8}  "
-        f"{rate_cell(r['errors_s'], r['append_reset']):>7}  {'':>8}  {'':>10}"
-    )
+    print(_row(
+        ts,
+        "append (infino)",
+        "",  # messages are only counted on dequeue from NATS
+        rate_cell(r["rows_s"], r["append_reset"]),
+        bytes_cell(r["bytes_s"], r["append_reset"]),
+        rate_cell(r["errors_s"], r["append_reset"]),
+        "",  # pending/backlog are NATS-side gauges, shown on the rcvd row
+        "",
+    ))
 
 
 def run(url: str, interval: float, count: int | None) -> int:
@@ -241,11 +299,8 @@ def run(url: str, interval: float, count: int | None) -> int:
             except Exception as e:
                 # Surface fetch errors inline (daemon down, port wrong) but keep
                 # the loop alive so a transient blip doesn't kill the monitor.
-                print(
-                    f"{datetime.fromtimestamp(time.time()).strftime('%H:%M:%S'):>8}  "
-                    f"ERROR: {e}",
-                    file=sys.stderr,
-                )
+                ts = datetime.fromtimestamp(time.time()).strftime("%H:%M:%S")
+                print("%8s  ERROR: %s" % (ts, e), file=sys.stderr)
                 time.sleep(interval)
                 continue
             _print_row(now, cur, prev, prev_t)

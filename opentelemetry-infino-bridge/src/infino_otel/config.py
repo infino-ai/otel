@@ -73,6 +73,11 @@ class Config:
     infino_url: str
     infino_key: str | None
     infino_database: str | None
+    # Watchdog on one Infino append: longer than this and the consumer treats
+    # the append as failed (no ack, so JetStream redelivers). The Infino SDK
+    # exposes no request timeout, so a hung connection would otherwise block
+    # that signal's append executor forever with nothing logged. ``None``
+    # (``INFINO_TIMEOUT`` <= 0) disables the watchdog.
     infino_timeout: float | None
 
     # Tables (one per signal)
@@ -159,11 +164,14 @@ def load_config() -> Config:
     if infino_url is None:
         raise ValueError("INFINO_URL is required")
 
+    # Append watchdog: <= 0 disables it (see Config.infino_timeout).
+    timeout_s = _env_float("INFINO_TIMEOUT", 30.0)
+
     return Config(
         infino_url=infino_url,
         infino_key=_env_str("INFINO_KEY"),
         infino_database=_env_str("INFINO_DATABASE"),
-        infino_timeout=_env_float("INFINO_TIMEOUT", 0.0) or None,
+        infino_timeout=timeout_s if timeout_s > 0 else None,
         logs_table=_env_str("LOGS_TABLE", "otel_logs"),
         metrics_table=_env_str("METRICS_TABLE", "otel_metrics"),
         traces_table=_env_str("TRACES_TABLE", "otel_traces"),
