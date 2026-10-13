@@ -1,0 +1,35 @@
+# Build a Collector image with the NATS exporter compiled in.
+#
+# The NATS exporter is not in any public Collector distribution, so it must be
+# compiled in with the OpenTelemetry Collector Builder (ocb). This builds the
+# published natsexporter v0.2.0 (no local module replaces) against a matching
+# collector core version (v0.159.0).
+#
+# The synadia repo's own deploy/Dockerfile pins core v0.133.0 but points the
+# nats modules at local v0.0.0 working copies that target core v0.159.0, which
+# fails to compile — so we use the published v0.2.0 gomod instead.
+#
+# Build (e.g. via docker compose, which does this automatically):
+#   docker build -f otel/Dockerfile.collector -t otelcol-nats:e2e otel/
+#
+# The runtime image expects a config mounted at /etc/otelcol/config.yaml.
+
+# ---- build stage: run ocb ----
+FROM golang:1.25 AS build
+# Fully static binary so it runs in the distroless/static base below.
+ENV CGO_ENABLED=0
+WORKDIR /src
+COPY builder-config.yaml .
+# ocb version must match the collector component versions in builder-config.yaml.
+RUN go install go.opentelemetry.io/collector/cmd/builder@v0.159.0
+RUN builder --config builder-config.yaml
+# Fail early (in build, not at runtime) if the binary isn't static.
+RUN ! ldd _build/otelcol-nats 2>/dev/null | grep -q '=>' || (echo "binary is dynamically linked" && exit 1)
+
+# ---- runtime stage: distroless ----
+FROM gcr.io/distroless/static-debian12:nonroot
+COPY --from=build /src/_build/otelcol-nats /otelcol-nats
+# 4317 OTLP/gRPC, 4318 OTLP/HTTP (from applications)
+EXPOSE 4317 4318
+ENTRYPOINT ["/otelcol-nats"]
+CMD ["--config", "/etc/otelcol/config.yaml"]

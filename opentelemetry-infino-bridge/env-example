@@ -1,0 +1,85 @@
+#
+# infino-otel docker-compose configuration.
+#
+# Copy this file to `.env` and edit for your site:
+#     cp env-example .env
+#
+# Docker Compose auto-loads `.env` from this directory and interpolates the
+# ${VAR} / ${VAR:-default} references in docker-compose.yml. Every variable
+# has a default, so the E2E works with no `.env` at all — but for a live site
+# you'll at least want to set the INFINO_* connection values.
+#
+# `.env` is gitignored; never commit real credentials.
+#
+
+# --- Docker compose project name
+# This sets the prefix for container names; useful if you run multiple
+# instances on the same Docker host.
+#COMPOSE_PROJECT_NAME="opentelemetry-infino-bridge"
+
+# --- Infino connection -----------------------------------------------------
+# Local testing (data written to the infino-otel named volume, read back for testing):
+#   INFINO_URL=/data/infino
+#
+# Infino Cloud (durable, remote):
+#   INFINO_URL=https://api.platform.infino.ws
+#   INFINO_KEY=<api-key>
+#   INFINO_DATABASE=<database-name>
+#
+# The database is created at startup only if it does not already exist (the
+# API key must have permission to create databases).
+#
+# INFINO_URL is required by the daemon (startup fails fast if unset).
+INFINO_URL=https://api.platform.infino.ws
+INFINO_KEY=
+INFINO_DATABASE=
+# Append watchdog, in seconds (default 30). An Infino append slower than this
+# is treated as failed: one warning in the log, the batch is NOT acked, and
+# NATS redelivers it. Bounds a hung connection (the Infino SDK has no request
+# timeout of its own). 0 disables the watchdog.
+# INFINO_TIMEOUT=30
+
+# --- Tables (created if missing) ------------------------------------------
+LOGS_TABLE=otel_logs
+METRICS_TABLE=otel_metrics
+TRACES_TABLE=otel_traces
+
+# --- Performance tuning
+# FETCH_BATCH_SIZE=1024
+# FETCH_MAX_BYTES=32MiB
+# FETCH_TIMEOUT_S=1.0
+# BATCH_MAX_ROWS=300000
+# BATCH_MAX_BYTES=128MiB
+# BATCH_IDLE_TIMEOUT_S=1.0
+# ACK_CHUNK_ROWS=500000
+# Sink: bound on each Infino append (Arrow bytes and rows). Keep the byte
+# value under Infino Cloud's 128MiB request cap; the SDK re-encodes rows so
+# wire bytes can exceed client-side size (413 = split, 503 = retry).
+# SINK_MAX_BATCH_BYTES=64MiB
+# SINK_MAX_BATCH_ROWS=300000
+# POLL_INTERVAL_S=0.1
+# BACKLOG_REFRESH_S=1.0
+# Forked decode/transform worker processes (transcode is GIL-bound, so this
+# is the parallelism knob). 0 = in-process backend (escape hatch).
+# TRANSCODE_WORKERS=4
+# Max payload size accepted by the decode layer (bytes or KiB/MiB/GiB suffix).
+# Should match nats-server.conf max_payload; oversized payloads are rejected
+# as poison messages (ack + skip) rather than parsed into memory.
+# MAX_DECODE_BYTES=32MiB
+
+# --- Ports -----------------------------------------------------------------
+# The following ports will be exposed on 0.0.0.0 on the host. The service
+# uses other ports for internal communication which are not listed here,
+# such as the NATS messagebus.
+#
+# This service assumes a trusted network and does not enable authentication,
+# access control lists, or encryption on these ports.
+#
+# Prometheus compatible logging endpoint on /metrics
+PROMETHEUS_PORT=8080
+# OTel Collector OTLP ingest ports (gRPC, HTTP)
+OTEL_GRPC_PORT=4317
+OTEL_HTTP_PORT=4318
+# OTel Collector internal Prometheus /metrics port (compose-only host mapping;
+# the collector always binds 8888 inside its container)
+# OTELCOL_METRICS_PORT=8888

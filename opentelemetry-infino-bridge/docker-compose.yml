@@ -1,0 +1,127 @@
+#
+# E2E docker-compose for infino-otel.
+#
+# Three services:
+#   nats         NATS JetStream server (official image, major-pinned).
+#                Producers write here; the daemon consumes from here.
+#   infino-otel  the daemon: consumes the three OTel subjects and appends
+#                them to Infino.
+#   collector    a custom OTel Collector with the NATS exporter compiled in
+#                (OTLP receiver + NATS exporter + batch processor).
+#
+# Configuration:
+#   Copy `env-example` to `.env` and edit it for your site. Docker Compose
+#   auto-loads `.env` from this directory and interpolates ${VAR} /
+#   ${VAR:-default} references below. Every variable has a sensible default,
+#   so `docker compose up` works with no `.env` at all (local-path Infino for
+#   E2E testing).
+#
+# `docker compose up -d` builds the two images automatically:
+#   - infino-otel:dev   (from ./Dockerfile)
+#   - otelcol-nats:e2e  (from ./otel/Dockerfile.collector, via ocb; first
+#     build takes a minute or two for the Go compile, then it is cached)
+#
+# Then generate synthetic telemetry (requires telemetrygen; `-h` for options):
+#     GOBIN=$HOME/go/bin tools/gen_otel_stream.sh -s logs -c 100 -r 10.0
+#     GOBIN=$HOME/go/bin tools/gen_otel_stream.sh -s metrics -c 50 -r 5.0
+#     GOBIN=$HOME/go/bin tools/gen_otel_stream.sh -s traces -c 25 -r 5.0
+#
+# Verify the data landed in Infino (named volume `infino-otel`; the database
+# is at /data/infino in the container):
+#     docker compose exec -T infino-otel python3 /app/tools/verify_infino.py --url /data/infino
+#
+# For Infino Cloud, set INFINO_URL / INFINO_KEY / INFINO_DATABASE in `.env`
+# (see env-example).
+#
+services:
+  # NATS JetStream. Durable store on the nats-data volume; the monitoring
+  # port (8222) is for the healthcheck only and is not exposed.
+  # Most server options (max_payload, JetStream limits) are config-file-only
+  # in nats-server, so they live in nats/nats-server.conf (mounted ro).
+  nats:
+    image: nats:2-alpine
+    command: ["--jetstream", "--config", "/etc/nats-server.conf", "-m", "8222"]
+    volumes:
+      - nats-data:/data
+      - ./nats/nats-server.conf:/etc/nats-server.conf:ro
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8222/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+
+  infino-otel:
+    image: infino-otel:dev
+    build:
+      context: .
+    ports:
+      - "${PROMETHEUS_PORT:-8080}:${PROMETHEUS_PORT:-8080}"   # Prometheus /metrics
+    environment:
+      # Infino connection. Defaults point at the local /data volume (E2E).
+      # For Infino Cloud, set these in .env (see env-example).
+      INFINO_URL: ${INFINO_URL:-/data/infino}
+      INFINO_KEY: ${INFINO_KEY:-}
+      INFINO_DATABASE: ${INFINO_DATABASE:-}
+      # Append watchdog: an Infino append slower than this is treated as
+      # failed — no ack, so JetStream redelivers it. Bounds a hung connection
+      # (the Infino SDK has no request timeout of its own). 0 disables it.
+      INFINO_TIMEOUT: ${INFINO_TIMEOUT:-30}
+      # Tables (create if missing).
+      LOGS_TABLE: ${LOGS_TABLE:-otel_logs}
+      METRICS_TABLE: ${METRICS_TABLE:-otel_metrics}
+      TRACES_TABLE: ${TRACES_TABLE:-otel_traces}
+      # NATS connection: the compose service name; the server listens on the
+      # standard 4222 internally.
+      NATS_URL: nats://nats
+      # Prometheus metrics port (inside the container).
+      PROMETHEUS_PORT: ${PROMETHEUS_PORT:-8080}
+      # Performance tuning
+      FETCH_BATCH_SIZE: ${FETCH_BATCH_SIZE:-1024}
+      FETCH_MAX_BYTES: ${FETCH_MAX_BYTES:-32MiB}
+      FETCH_TIMEOUT_S: ${FETCH_TIMEOUT_S:-1.0}
+      BATCH_MAX_ROWS: ${BATCH_MAX_ROWS:-300000}
+      BATCH_MAX_BYTES: ${BATCH_MAX_BYTES:-128MiB}
+      BATCH_IDLE_TIMEOUT_S: ${BATCH_IDLE_TIMEOUT_S:-1.0}
+      ACK_CHUNK_ROWS: ${ACK_CHUNK_ROWS:-500000}
+      SINK_MAX_BATCH_BYTES: ${SINK_MAX_BATCH_BYTES:-64MiB}
+      SINK_MAX_BATCH_ROWS: ${SINK_MAX_BATCH_ROWS:-300000}
+      POLL_INTERVAL_S: ${POLL_INTERVAL_S:-0.1}
+      BACKLOG_REFRESH_S: ${BACKLOG_REFRESH_S:-1.0}
+      MAX_DECODE_BYTES: ${MAX_DECODE_BYTES:-32MiB}
+      # Transcode parallelism: forked decode/transform worker processes
+      # (0 = in-process backend, debugging escape hatch).
+      TRANSCODE_WORKERS: ${TRANSCODE_WORKERS:-4}
+    volumes:
+      - infino-otel:/data
+    depends_on:
+      nats:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Custom collector with the NATS exporter compiled in. Built by compose from
+  # otel/Dockerfile.collector (ocb); the image is cached after the first build.
+  # It gates on the daemon's health too, because the daemon is what creates
+  # otel-stream (a JetStream publish before the stream exists would fail).
+  collector:
+    image: otelcol-nats:e2e
+    build:
+      context: ./otel
+      dockerfile: Dockerfile.collector
+    command: ["--config", "/etc/otelcol/config.yaml"]
+    volumes:
+      - ./otel/otel-collector-config.yaml:/etc/otelcol/config.yaml:ro
+    ports:
+      - "${OTEL_GRPC_PORT:-4317}:${OTEL_GRPC_PORT:-4317}"   # OTLP/gRPC
+      - "${OTEL_HTTP_PORT:-4318}:${OTEL_HTTP_PORT:-4318}"   # OTLP/HTTP
+      - "${OTELCOL_METRICS_PORT:-8888}:8888"                # otelcol internal /metrics
+    depends_on:
+      nats:
+        condition: service_healthy
+      infino-otel:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  infino-otel:
+  nats-data:

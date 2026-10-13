@@ -1,0 +1,23 @@
+# Corrected ocb manifest: use the PUBLISHED natsexporter v0.2.0 (no local
+# replaces) with a matching collector core version (v0.159.0).
+#
+# The synadia repo's own deploy/builder-config.yaml pins core v0.133.0 but
+# points the nats modules at local v0.0.0 working copies that target core
+# v0.159.0, which fails to compile. v0.2.0 is a published module targeting
+# core v0.159.0, so aligning everything to v0.159.0 builds cleanly.
+#
+# Components: otlp receiver (ingest from apps) + nats exporter (forward to
+# JetStream) + batch processor.
+dist:
+  name: otelcol-nats
+  description: OpenTelemetry Collector with the NATS exporter (v0.2.0)
+  output_path: ./_build
+
+receivers:
+  - gomod: go.opentelemetry.io/collector/receiver/otlpreceiver v0.159.0
+
+exporters:
+  - gomod: github.com/synadia-io/opentelemetry-collector-nats/exporter/natsexporter v0.2.0
+
+processors:
+  - gomod: go.opentelemetry.io/collector/processor/batchprocessor v0.159.0

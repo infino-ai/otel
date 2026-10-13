@@ -1,0 +1,41 @@
+# --- Secrets / local config ------------------------------------------------
+# Never commit live site settings or credentials.
+.env
+
+# --- Python ----------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+
+# --- Test / tooling caches -------------------------------------------------
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# --- E2E / runtime data ----------------------------------------------------
+# Local-path Infino data from ad-hoc runs (compose uses a named volume,
+# and the README's read-back step copies it out to ./infino-readback).
+data/
+infino-readback/
+
+# --- Profiling artifacts ---------------------------------------------------
+# py-spy speedscope dumps embed absolute paths from the machine they were
+# captured on; keep them local.
+profiling/profile*.json
+
+# --- One-off operator tools ------------------------------------------------
+# Hardcoded to a specific test database; not part of the shipped stack.
+tools/drop_otel_test_db.py
+
+# --- Editor / OS -----------------------------------------------------------
+.idea/
+.vscode/
+*.swp
+.DS_Store
