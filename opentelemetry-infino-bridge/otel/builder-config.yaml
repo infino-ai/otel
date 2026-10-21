@@ -7,7 +7,8 @@
 # core v0.159.0, so aligning everything to v0.159.0 builds cleanly.
 #
 # Components: otlp receiver (ingest from apps) + nats exporter (forward to
-# JetStream) + batch processor.
+# JetStream) + batch processor; plus the prometheus receiver + exporter for
+# the aggregated metrics endpoint (see otel-collector-metrics.yaml).
 dist:
   name: otelcol-nats
   description: OpenTelemetry Collector with the NATS exporter (v0.2.0)
@@ -15,9 +16,26 @@ dist:
 
 receivers:
   - gomod: go.opentelemetry.io/collector/receiver/otlpreceiver v0.159.0
+  # prometheus receiver + exporter moved from core to contrib. Pinned to
+  # contrib v0.133.0: this is the version line natsexporter v0.2.0 was built
+  # against (its pkg/ottl v0.133.0 requirement), and a newer contrib pulls a
+  # timeutils that no longer compiles with that ottl. MVS lifts core to
+  # v0.159.0, which is what natsexporter needs.
+  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/receiver/prometheusreceiver v0.133.0
 
 exporters:
   - gomod: github.com/synadia-io/opentelemetry-collector-nats/exporter/natsexporter v0.2.0
+  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/exporter/prometheusexporter v0.159.0
 
 processors:
   - gomod: go.opentelemetry.io/collector/processor/batchprocessor v0.159.0
+
+# prometheusreceiver v0.133.0 resolves prometheus/prometheus to an old
+# pseudo-version whose OTLP translator does not compile against the newer
+# client_golang pulled in by other components; lift it to a tagged release.
+replaces:
+  - github.com/prometheus/prometheus => github.com/prometheus/prometheus v0.314.0
+  # natsexporter v0.2.0 pins pkg/ottl v0.133.0, which uses timeutils symbols
+  # removed in later contrib; exporter v0.159.0 forces timeutils up via
+  # coreinternal, so hold timeutils at the version ottl v0.133 expects.
+  - github.com/open-telemetry/opentelemetry-collector-contrib/internal/coreinternal => github.com/open-telemetry/opentelemetry-collector-contrib/internal/coreinternal v0.133.0

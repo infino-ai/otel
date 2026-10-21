@@ -277,6 +277,15 @@ async def run(
     # --- Metrics --------------------------------------------------------
     metrics = Metrics()
 
+    # End-to-end message age: the sink observes (durable-append time − the
+    # row's collector ingest stamp) per appended batch, straight from its
+    # append thread. Logs only — the metrics/traces schemas carry no
+    # observed-time field.
+    for sig, sink in sinks.items():
+        sink.message_age_hook = (
+            lambda age, _sig=sig: metrics.record_message_age(_sig, age)
+        )
+
     def _on_batch(sig: str) -> Callable[[Batch], None]:
         return lambda batch: metrics.record_batch(
             sig, batch.row_count, batch.nbytes

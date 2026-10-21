@@ -12,6 +12,8 @@
 # The exporter does NOT create the stream — the infino-otel daemon creates
 # otel-stream at startup.
 #
+# OTel Collector metrics are defined in ./otel-collector-metrics.yaml
+#
 receivers:
   otlp:
     protocols:
@@ -52,19 +54,3 @@ service:
       processors: [batch]
       exporters: [nats]
 
-  # Internal telemetry exposed as a Prometheus pull reader. The collector
-  # binds its default reader to 127.0.0.1, which the compose port mapping
-  # can't reach (it forwards to the container's non-loopback address), so we
-  # bind 0.0.0.0 to expose the collector's own receiver/exporter counters
-  # for the data bridge:
-  #   otelcol_receiver_accepted_{log_records|metric_data_points|spans}
-  #   otelcol_exporter_sent_{log_records|metric_data_points|spans}
-  telemetry:
-    metrics:
-      level: detailed
-      readers:
-        - pull:
-            exporter:
-              prometheus:
-                host: 0.0.0.0
-                port: 8888

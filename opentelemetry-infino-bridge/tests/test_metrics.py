@@ -274,6 +274,25 @@ def test_all_signals_present_in_output(metrics):
         assert f'signal="{sig}"' in text
 
 
+def test_message_age_observed(metrics):
+    # Observed directly from the sink's append thread (no poller round-trip).
+    metrics.record_message_age("logs", 1.5)
+    text = _text(metrics)
+    assert _counter_value(text, "infino_otel_message_age_seconds_count",
+                          {"signal": "logs"}) == 1
+    # 1.5s falls in the (1.0, 2.5] bucket.
+    assert _counter_value(text, "infino_otel_message_age_seconds_bucket",
+                          {"signal": "logs", "le": "2.5"}) == 1
+    # Other signals are present but unobserved (metrics/traces rows carry no
+    # observed-time field, so only logs populate the histogram).
+    assert _counter_value(text, "infino_otel_message_age_seconds_count",
+                          {"signal": "traces"}) == 0
+    # No consumers registered; instruments still exist for all signals.
+    text = _text(metrics)
+    for sig in ("logs", "metrics", "traces"):
+        assert f'signal="{sig}"' in text
+
+
 def test_created_timestamps_are_integer_seconds(metrics):
     # prometheus_client renders *_created timestamps with float.__repr__,
     # which for epoch-second values (~1.7e9) produces scientific notation

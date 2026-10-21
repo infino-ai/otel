@@ -12,8 +12,8 @@ Pipeline and the counters read at each hop (all read live, no daemon changes):
     telemetrygen --OTLP--> collector --JetStream--> NATS --pull--> daemon --append--> Infino
 
   * collector  (otelcol internal telemetry, Prometheus ``:8888``)
-        otelcol_receiver_accepted_{log_records|metric_data_points|spans}
-        otelcol_exporter_sent_{log_records|metric_data_points|spans}
+        otelcol_receiver_accepted_{log_records|metric_points|spans}
+        otelcol_exporter_sent_{log_records|metric_points|spans}
         otelcol_*_refused_*  (drop counters)
   * daemon     (infino-otel Prometheus, ``:8080``)
         infino_otel_rows_received_total{signal}         rows decoded off the wire

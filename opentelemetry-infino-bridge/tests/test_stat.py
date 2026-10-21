@@ -4,6 +4,7 @@ formatting, CLI."""
 from __future__ import annotations
 
 import importlib.util
+import re
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
 
@@ -78,6 +79,21 @@ def test_read_does_not_confuse_prefix_names(monkeypatch):
     monkeypatch.setattr(stat, "_fetch", lambda url: body)
     vals = stat._read("http://x/metrics")
     assert vals["rows"] == 100
+
+
+def test_read_strips_aggregation_prefix(monkeypatch):
+    # The collector's aggregated metrics view (otel-collector-metrics.yaml)
+    # re-serves every metric under an `infinobridge_` namespace; the tool must
+    # parse that view exactly like the daemon's own endpoint.
+    prefixed = re.sub(r"(?m)^infino_otel_", "infinobridge_infino_otel_", SAMPLE)
+    monkeypatch.setattr(stat, "_fetch", lambda url: prefixed)
+    vals = stat._read("http://x:9464/metrics")
+    assert vals["received"] == 100
+    assert vals["rows"] == 200
+    assert vals["bytes"] == 5632
+    assert vals["errors"] == 3
+    assert vals["pending"] == 10
+    assert vals["backlog"] == 150
 
 
 def test_read_missing_backlog_is_zero(monkeypatch):
