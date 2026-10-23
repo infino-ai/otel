@@ -1342,13 +1342,13 @@
     },
     {
       "id": 34,
-      "title": "End-to-end message age (collector ingest → Infino append)",
-      "type": "timeseries",
+      "title": "End-to-end message age distribution (collector ingest → Infino append)",
+      "type": "heatmap",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Age of the oldest record in each appended batch: from the collector's ingest stamp (observed_timestamp) to the durable Infino append. Covers the collector hop, NATS queueing, transcode and batching — everything the append-duration panel excludes. Logs only (the metrics/traces schemas carry no observed-time field); assumes roughly synchronized clocks between the collector's host and the daemon's.",
+      "description": "Distribution of the age of the oldest record in each appended batch: from the collector's ingest stamp (observed_timestamp) to the durable Infino append. Covers the collector hop, NATS queueing, transcode and batching — everything the append-duration panel excludes. Each cell is the count of rows per 5-minute window whose age fell in that y-axis band (seconds); band counts are derived from the cumulative le series by the datasource's heatmap format, so there is no quantile interpolation — a single-number p99 over this histogram would interpolate linearly inside each band and can mislead when samples are sparse. A cluster of cells just past the 600 s band is the expected signature of an append watchdog timeout: the messages sit un-acked for ACK_WAIT_S (600 s) before JetStream redelivers them. Currently logs-only (the metrics/traces schemas carry no observed-time field); assumes roughly synchronized clocks between the collector's host and the daemon's.",
       "gridPos": {
         "h": 8,
         "w": 12,
@@ -1358,13 +1358,8 @@
       "fieldConfig": {
         "defaults": {
           "custom": {
-            "fillOpacity": 10,
-            "lineWidth": 1,
-            "spanNulls": true,
-            "stacking": {
-              "enabled": false,
-              "mode": "none"
-            }
+            "hideFrom": false,
+            "textAlign": "auto"
           },
           "mappings": [],
           "thresholds": {
@@ -1381,15 +1376,33 @@
         "overrides": []
       },
       "options": {
-        "legend": {
-          "calcs": [],
-          "displayMode": "list",
-          "placement": "bottom",
-          "showLegend": true
+        "calculate": false,
+        "cellGap": 0,
+        "color": {
+          "exponent": 0.5,
+          "mode": "scheme",
+          "reverse": false,
+          "scheme": "Turbo",
+          "steps": 64
         },
+        "exemplars": {
+          "colorMode": "alpha"
+        },
+        "legend": {
+          "show": false
+        },
+        "rowHeight": 0.9,
         "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
+          "mode": "default",
+          "showColorScale": false,
+          "yHistogram": false
+        },
+        "xAxis": {
+          "axisPlacement": "auto"
+        },
+        "yAxis": {
+          "axisPlacement": "auto",
+          "reversePalette": true
         }
       },
       "targets": [
@@ -1398,27 +1411,11 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "histogram_quantile(0.5, sum by (le, signal) (rate(infinobridge_infino_otel_message_age_seconds_bucket[5m])))",
-          "legendFormat": "p50 {{signal}}",
+          "editorMode": "code",
+          "expr": "sum by (le) (rate(infinobridge_infino_otel_message_age_seconds_bucket[5m])) * 300",
+          "format": "heatmap",
+          "legendFormat": "{{le}}",
           "refId": "A"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "expr": "histogram_quantile(0.9, sum by (le, signal) (rate(infinobridge_infino_otel_message_age_seconds_bucket[5m])))",
-          "legendFormat": "p90 {{signal}}",
-          "refId": "B"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "expr": "histogram_quantile(0.99, sum by (le, signal) (rate(infinobridge_infino_otel_message_age_seconds_bucket[5m])))",
-          "legendFormat": "p99 {{signal}}",
-          "refId": "C"
         }
       ]
     },

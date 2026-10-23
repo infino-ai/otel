@@ -537,8 +537,12 @@ The dashboard is organized top-down:
    so percentiles are estimates.
 4. **Latency** — Infino append ACK latency p50/p90/p99 (the external
    Infino Cloud round-trip: intermittent timeouts show up here), the mean,
-   and the collector's internal gRPC export duration. A placeholder panel
-   marks where end-to-end message age goes once the daemon instruments it.
+   and the collector's internal gRPC export duration; plus the end-to-end
+   message-age distribution (collector ingest → durable append) as a
+   **heatmap** — one cell per age band, so no quantile interpolation is
+   involved. A cluster of cells just past the 600 s band is the expected
+   signature of an append timeout: the messages wait out `ACK_WAIT_S`
+   (600 s) before JetStream redelivers them.
 5. **Errors & retries** — Infino errors by type (503 / 413 / timeout /
    conflict / other), daemon decode errors, collector receiver failures, and
    the 503 retry rate.

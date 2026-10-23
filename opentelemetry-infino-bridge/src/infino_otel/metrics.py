@@ -70,8 +70,14 @@ APPEND_DURATION_BUCKETS = (
 )
 # End-to-end message age spans sub-second (healthy) to the better part of an
 # hour when a backlog drains (redelivered old messages), so the tail is long.
+# The tail is deliberately fine-grained from 600 s to 3600 s: a watchdog
+# timeout abandons the messages to JetStream redelivery after ACK_WAIT_S
+# (600 s), so real ages cluster just past 600 s — a single 600→1800 bucket
+# would make any quantile interpolation over it (p90/p99 on the dashboard)
+# read ~1200 s for a true ~650 s age. Keep bands ≤ 300 s wide there.
 MESSAGE_AGE_BUCKETS = (
-    0.1, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0,
+    0.1, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0,
+    600.0, 900.0, 1200.0, 1500.0, 1800.0, 2400.0, 3000.0, 3600.0,
 )
 
 # Matches a ``*_created`` sample line and captures its numeric value.
