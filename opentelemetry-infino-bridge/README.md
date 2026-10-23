@@ -2,12 +2,7 @@
 
 Bridge OpenTelemetry streams (logs, metrics, traces) into [Infino](https://infino.ai) via NATS JetStream.
 
-```
-OTel entities ──OTLP──► OTel Collector ──NATS JetStream──► infino-otel daemon ──► Infino
-                          (collector)        (nats)                                otel_logs
-                                                                                   otel_metrics
-                                                                                   otel_traces
-```
+![OpenTelemetry to Infino Bridge data plane](docs/otel-bridge-diagram.svg)
 
 The reference `docker-compose.yml` runs three services: a standalone
 `nats` (JetStream), the `infino-otel` daemon (consumes the OTel subjects,
@@ -471,6 +466,14 @@ received by the collector → exported to NATS → fetched by the daemon →
 appended to Infino — plus batch sizes, Infino append latency, error and
 retry rates, and NATS server health.
 
+### The data-plane diagram
+
+The diagram at the top of this README — and inside the Grafana dashboard's
+Message flow section — is rendered from `docs/otel-bridge-diagram.dot`. Edit
+the DOT, then run `python3 tools/render_dashboard_diagram.py` (requires
+graphviz) to regenerate `docs/otel-bridge-diagram.svg` and the dashboard's
+diagram panel in one step.
+
 ### What Prometheus scrapes
 
 One endpoint covers the whole pipeline. The collector runs a second config
@@ -532,17 +535,18 @@ The dashboard is organized top-down:
 2. **Message flow** — records received by the collector, exported to NATS,
    fetched by the daemon, appended to Infino, per signal, plus a
    received-vs-appended overlay whose divergence is backlog growth or loss.
-3. **Message size** — batch byte/row percentiles (median, p90, p99) on the
-   daemon and collector side, plus byte throughput. Bucket edges are coarse,
-   so percentiles are estimates.
-4. **Latency** — Infino append ACK latency p50/p90/p99 (the external
-   Infino Cloud round-trip: intermittent timeouts show up here), the mean,
-   and the collector's internal gRPC export duration; plus the end-to-end
-   message-age distribution (collector ingest → durable append) as a
-   **heatmap** — one cell per age band, so no quantile interpolation is
-   involved. A cluster of cells just past the 600 s band is the expected
-   signature of an append timeout: the messages wait out `ACK_WAIT_S`
-   (600 s) before JetStream redelivers them.
+3. **Message size** — batch byte/row distributions on the daemon and collector
+   side as heatmaps (one cell per size band per 5-minute window; the underlying
+   bucket edges are an order of magnitude wide, so a heatmap is shown instead
+   of interpolated percentile lines), plus byte throughput.
+4. **Latency** — the Infino append ACK latency distribution (the external
+   Infino Cloud round-trip: intermittent slow appends show up as cells in the
+   upper bands) and the collector's internal gRPC export duration
+   distribution, both as heatmaps; plus the end-to-end message-age
+   distribution heatmap (collector ingest → durable append), where a cluster
+   of cells just past the 600 s band is the expected signature of an append
+   timeout: the messages wait out `ACK_WAIT_S` (600 s) before JetStream
+   redelivers them.
 5. **Errors & retries** — Infino errors by type (503 / 413 / timeout /
    conflict / other), daemon decode errors, collector receiver failures, and
    the 503 retry rate.

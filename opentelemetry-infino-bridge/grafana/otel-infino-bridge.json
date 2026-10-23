@@ -3,7 +3,7 @@
     {
       "name": "DS_PROMETHEUS",
       "label": "Prometheus",
-      "description": "Prometheus server scraping infino-otel (:8080), otel-collector (:8888) and nats-exporter (:7777)",
+      "description": "Prometheus server containing metrics from the Infino OTel Bridge endpoint (:8888)",
       "type": "datasource",
       "pluginId": "prometheus",
       "pluginName": "Prometheus"
@@ -104,7 +104,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "The collector's internal telemetry reader is healthy (the self-scrape target). 1 = up, 0 = down.",
+      "description": "The collector's own metrics endpoint is healthy. 1 = up, 0 = down.",
       "gridPos": {
         "h": 3,
         "w": 4,
@@ -218,7 +218,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Un-acked NATS messages in flight (in-flight window, summed across signals). Pinned at its bound means the pipeline is saturated.",
+      "description": "Un-acked NATS messages in flight, summed across signals. Pinned at its maximum means the pipeline is saturated.",
       "gridPos": {
         "h": 3,
         "w": 4,
@@ -278,7 +278,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Messages still in the stream awaiting delivery to the daemon consumers (summed across signals). Sustained non-zero = the bridge is not keeping up (or the consumer is down).",
+      "description": "Messages in the stream not yet delivered to the daemon. Sustained non-zero means the bridge isn't keeping up (or the consumer is down).",
       "gridPos": {
         "h": 3,
         "w": 4,
@@ -338,7 +338,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Consecutive failed Infino appends (max across signals). Non-zero is a sustained-failure signal; resets to 0 on the next successful append.",
+      "description": "Consecutive failed Infino appends (worst signal). Non-zero means a sustained failure; resets to 0 on the next success.",
       "gridPos": {
         "h": 3,
         "w": 3,
@@ -402,6 +402,21 @@
       }
     },
     {
+      "id": 60,
+      "title": "",
+      "type": "text",
+      "gridPos": {
+        "h": 2,
+        "w": 24,
+        "x": 0,
+        "y": 4
+      },
+      "options": {
+        "mode": "html",
+        "content": "<img src=\"data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iMTAwJSIgcHJlc2VydmVBc3BlY3RSYXRpbz0ieE1pZFlNaWQgbWVldCIKIHZpZXdCb3g9IjAuMDAgMC4wMCA4MzkuMDAgNDQuMDAiIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIgeG1sbnM6eGxpbms9Imh0dHA6Ly93d3cudzMub3JnLzE5OTkveGxpbmsiPgo8ZyBpZD0iZ3JhcGgwIiBjbGFzcz0iZ3JhcGgiIHRyYW5zZm9ybT0ic2NhbGUoMSAxKSByb3RhdGUoMCkgdHJhbnNsYXRlKDQgNDApIj4KPHRpdGxlPmJyaWRnZTwvdGl0bGU+CjxnIGlkPSJub2RlMSIgY2xhc3M9Im5vZGUiPgo8dGl0bGU+QXBwbGljYXRpb24gbWV0cmljczwvdGl0bGU+CjxwYXRoIGZpbGw9IiNmMmY0ZjgiIHN0cm9rZT0iIzhhOTNhMiIgc3Ryb2tlLXdpZHRoPSIxLjUiIGQ9Ik0xNDcuNDIsLTM2QzE0Ny40MiwtMzYgMTIsLTM2IDEyLC0zNiA2LC0zNiAwLC0zMCAwLC0yNCAwLC0yNCAwLC0xMiAwLC0xMiAwLC02IDYsMCAxMiwwIDEyLDAgMTQ3LjQyLDAgMTQ3LjQyLDAgMTUzLjQyLDAgMTU5LjQyLC02IDE1OS40MiwtMTIgMTU5LjQyLC0xMiAxNTkuNDIsLTI0IDE1OS40MiwtMjQgMTU5LjQyLC0zMCAxNTMuNDIsLTM2IDE0Ny40MiwtMzYiLz4KPHRleHQgeG1sOnNwYWNlPSJwcmVzZXJ2ZSIgdGV4dC1hbmNob3I9Im1pZGRsZSIgeD0iNzkuNzEiIHk9Ii0xMy4zMiIgZm9udC1mYW1pbHk9IkhlbHZldGljYSxzYW5zLVNlcmlmIiBmb250LXNpemU9IjE0LjAwIiBmaWxsPSIjMWExYTFhIj5BcHBsaWNhdGlvbiBtZXRyaWNzPC90ZXh0Pgo8L2c+CjxnIGlkPSJub2RlMiIgY2xhc3M9Im5vZGUiPgo8dGl0bGU+T1RlbCBDb2xsZWN0b3I8L3RpdGxlPgo8cGF0aCBmaWxsPSIjZjJmNGY4IiBzdHJva2U9IiM4YTkzYTIiIHN0cm9rZS13aWR0aD0iMS41IiBkPSJNMzAzLjg0LC0zNkMzMDMuODQsLTM2IDIwNy40MiwtMzYgMjA3LjQyLC0zNiAyMDEuNDIsLTM2IDE5NS40MiwtMzAgMTk1LjQyLC0yNCAxOTUuNDIsLTI0IDE5NS40MiwtMTIgMTk1LjQyLC0xMiAxOTUuNDIsLTYgMjAxLjQyLDAgMjA3LjQyLDAgMjA3LjQyLDAgMzAzLjg0LDAgMzAzLjg0LDAgMzA5Ljg0LDAgMzE1Ljg0LC02IDMxNS44NCwtMTIgMzE1Ljg0LC0xMiAzMTUuODQsLTI0IDMxNS44NCwtMjQgMzE1Ljg0LC0zMCAzMDkuODQsLTM2IDMwMy44NCwtMzYiLz4KPHRleHQgeG1sOnNwYWNlPSJwcmVzZXJ2ZSIgdGV4dC1hbmNob3I9Im1pZGRsZSIgeD0iMjU1LjYzIiB5PSItMTMuMzIiIGZvbnQtZmFtaWx5PSJIZWx2ZXRpY2Esc2Fucy1TZXJpZiIgZm9udC1zaXplPSIxNC4wMCIgZmlsbD0iIzFhMWExYSI+T1RlbCBDb2xsZWN0b3I8L3RleHQ+CjwvZz4KPGcgaWQ9ImVkZ2UxIiBjbGFzcz0iZWRnZSI+Cjx0aXRsZT5BcHBsaWNhdGlvbiBtZXRyaWNzJiM0NTsmZ3Q7T1RlbCBDb2xsZWN0b3I8L3RpdGxlPgo8cGF0aCBmaWxsPSJub25lIiBzdHJva2U9IiM4YTkzYTIiIHN0cm9rZS13aWR0aD0iMS41IiBkPSJNMTYwLjA0LC0xOEMxNjguMjIsLTE4IDE3Ni41LC0xOCAxODQuNTgsLTE4Ii8+Cjxwb2x5Z29uIGZpbGw9IiM4YTkzYTIiIHN0cm9rZT0iIzhhOTNhMiIgc3Ryb2tlLXdpZHRoPSIxLjUiIHBvaW50cz0iMTg0LjQxLC0yMC44IDE5Mi40MSwtMTggMTg0LjQxLC0xNS4yIDE4NC40MSwtMjAuOCIvPgo8L2c+CjxnIGlkPSJub2RlMyIgY2xhc3M9Im5vZGUiPgo8dGl0bGU+TkFUUyBKZXRTdHJlYW08L3RpdGxlPgo8cGF0aCBmaWxsPSIjZjJmNGY4IiBzdHJva2U9IiM4YTkzYTIiIHN0cm9rZS13aWR0aD0iMS41IiBkPSJNNDczLjc2LC0zNkM0NzMuNzYsLTM2IDM2My44NCwtMzYgMzYzLjg0LC0zNiAzNTcuODQsLTM2IDM1MS44NCwtMzAgMzUxLjg0LC0yNCAzNTEuODQsLTI0IDM1MS44NCwtMTIgMzUxLjg0LC0xMiAzNTEuODQsLTYgMzU3Ljg0LDAgMzYzLjg0LDAgMzYzLjg0LDAgNDczLjc2LDAgNDczLjc2LDAgNDc5Ljc2LDAgNDg1Ljc2LC02IDQ4NS43NiwtMTIgNDg1Ljc2LC0xMiA0ODUuNzYsLTI0IDQ4NS43NiwtMjQgNDg1Ljc2LC0zMCA0NzkuNzYsLTM2IDQ3My43NiwtMzYiLz4KPHRleHQgeG1sOnNwYWNlPSJwcmVzZXJ2ZSIgdGV4dC1hbmNob3I9Im1pZGRsZSIgeD0iNDE4LjgiIHk9Ii0xMy4zMiIgZm9udC1mYW1pbHk9IkhlbHZldGljYSxzYW5zLVNlcmlmIiBmb250LXNpemU9IjE0LjAwIiBmaWxsPSIjMWExYTFhIj5OQVRTIEpldFN0cmVhbTwvdGV4dD4KPC9nPgo8ZyBpZD0iZWRnZTIiIGNsYXNzPSJlZGdlIj4KPHRpdGxlPk9UZWwgQ29sbGVjdG9yJiM0NTsmZ3Q7TkFUUyBKZXRTdHJlYW08L3RpdGxlPgo8cGF0aCBmaWxsPSJub25lIiBzdHJva2U9IiM4YTkzYTIiIHN0cm9rZS13aWR0aD0iMS41IiBkPSJNMzE2LjE5LC0xOEMzMjQuMjgsLTE4IDMzMi42OCwtMTggMzQxLjAzLC0xOCIvPgo8cG9seWdvbiBmaWxsPSIjOGE5M2EyIiBzdHJva2U9IiM4YTkzYTIiIHN0cm9rZS13aWR0aD0iMS41IiBwb2ludHM9IjM0MC44OSwtMjAuOCAzNDguODksLTE4IDM0MC44OSwtMTUuMiAzNDAuODksLTIwLjgiLz4KPC9nPgo8ZyBpZD0ibm9kZTQiIGNsYXNzPSJub2RlIj4KPHRpdGxlPkluZmlubyYjNDU7T1RlbCBEYWVtb248L3RpdGxlPgo8cGF0aCBmaWxsPSIjZjJmNGY4IiBzdHJva2U9IiM4YTkzYTIiIHN0cm9rZS13aWR0aD0iMS41IiBkPSJNNjcyLjkzLC0zNkM2NzIuOTMsLTM2IDUzMy43NiwtMzYgNTMzLjc2LC0zNiA1MjcuNzYsLTM2IDUyMS43NiwtMzAgNTIxLjc2LC0yNCA1MjEuNzYsLTI0IDUyMS43NiwtMTIgNTIxLjc2LC0xMiA1MjEuNzYsLTYgNTI3Ljc2LDAgNTMzLjc2LDAgNTMzLjc2LDAgNjcyLjkzLDAgNjcyLjkzLDAgNjc4LjkzLDAgNjg0LjkzLC02IDY4NC45MywtMTIgNjg0LjkzLC0xMiA2ODQuOTMsLTI0IDY4NC45MywtMjQgNjg0LjkzLC0zMCA2NzguOTMsLTM2IDY3Mi45MywtMzYiLz4KPHRleHQgeG1sOnNwYWNlPSJwcmVzZXJ2ZSIgdGV4dC1hbmNob3I9Im1pZGRsZSIgeD0iNjAzLjM1IiB5PSItMTMuMzIiIGZvbnQtZmFtaWx5PSJIZWx2ZXRpY2Esc2Fucy1TZXJpZiIgZm9udC1zaXplPSIxNC4wMCIgZmlsbD0iIzFhMWExYSI+SW5maW5vJiM0NTtPVGVsIERhZW1vbjwvdGV4dD4KPC9nPgo8ZyBpZD0iZWRnZTMiIGNsYXNzPSJlZGdlIj4KPHRpdGxlPk5BVFMgSmV0U3RyZWFtJiM0NTsmZ3Q7SW5maW5vJiM0NTtPVGVsIERhZW1vbjwvdGl0bGU+CjxwYXRoIGZpbGw9Im5vbmUiIHN0cm9rZT0iIzhhOTNhMiIgc3Ryb2tlLXdpZHRoPSIxLjUiIGQ9Ik00ODYuNDgsLTE4QzQ5NC41MiwtMTggNTAyLjgzLC0xOCA1MTEuMTQsLTE4Ii8+Cjxwb2x5Z29uIGZpbGw9IiM4YTkzYTIiIHN0cm9rZT0iIzhhOTNhMiIgc3Ryb2tlLXdpZHRoPSIxLjUiIHBvaW50cz0iNTEwLjk5LC0yMC44IDUxOC45OSwtMTggNTEwLjk5LC0xNS4yIDUxMC45OSwtMjAuOCIvPgo8L2c+CjxnIGlkPSJub2RlNSIgY2xhc3M9Im5vZGUiPgo8dGl0bGU+SW5maW5vIENsb3VkPC90aXRsZT4KPHBhdGggZmlsbD0iI2YyZjRmOCIgc3Ryb2tlPSIjOGE5M2EyIiBzdHJva2Utd2lkdGg9IjEuNSIgZD0iTTgxOC44NSwtMzZDODE4Ljg1LC0zNiA3MzIuOTMsLTM2IDczMi45MywtMzYgNzI2LjkzLC0zNiA3MjAuOTMsLTMwIDcyMC45MywtMjQgNzIwLjkzLC0yNCA3MjAuOTMsLTEyIDcyMC45MywtMTIgNzIwLjkzLC02IDcyNi45MywwIDczMi45MywwIDczMi45MywwIDgxOC44NSwwIDgxOC44NSwwIDgyNC44NSwwIDgzMC44NSwtNiA4MzAuODUsLTEyIDgzMC44NSwtMTIgODMwLjg1LC0yNCA4MzAuODUsLTI0IDgzMC44NSwtMzAgODI0Ljg1LC0zNiA4MTguODUsLTM2Ii8+Cjx0ZXh0IHhtbDpzcGFjZT0icHJlc2VydmUiIHRleHQtYW5jaG9yPSJtaWRkbGUiIHg9Ijc3NS44OSIgeT0iLTEzLjMyIiBmb250LWZhbWlseT0iSGVsdmV0aWNhLHNhbnMtU2VyaWYiIGZvbnQtc2l6ZT0iMTQuMDAiIGZpbGw9IiMxYTFhMWEiPkluZmlubyBDbG91ZDwvdGV4dD4KPC9nPgo8ZyBpZD0iZWRnZTQiIGNsYXNzPSJlZGdlIj4KPHRpdGxlPkluZmlubyYjNDU7T1RlbCBEYWVtb24mIzQ1OyZndDtJbmZpbm8gQ2xvdWQ8L3RpdGxlPgo8cGF0aCBmaWxsPSJub25lIiBzdHJva2U9IiM4YTkzYTIiIHN0cm9rZS13aWR0aD0iMS41IiBkPSJNNjg1LjYyLC0xOEM2OTMuOTUsLTE4IDcwMi4zMiwtMTggNzEwLjQzLC0xOCIvPgo8cG9seWdvbiBmaWxsPSIjOGE5M2EyIiBzdHJva2U9IiM4YTkzYTIiIHN0cm9rZS13aWR0aD0iMS41IiBwb2ludHM9IjcxMC4yNiwtMjAuOCA3MTguMjYsLTE4IDcxMC4yNiwtMTUuMiA3MTAuMjYsLTIwLjgiLz4KPC9nPgo8L2c+Cjwvc3ZnPgo=\" alt=\"OpenTelemetry to Infino Bridge data plane\" style=\"width:100%;max-width:1024px;max-height:100%;display:block;margin:0 auto\" />"
+      }
+    },
+    {
       "id": 11,
       "title": "Received by OTel Collector",
       "type": "timeseries",
@@ -414,7 +429,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 4
+        "y": 6
       },
       "fieldConfig": {
         "defaults": {
@@ -468,7 +483,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "sum(rate(infinobridge_otelcol_receiver_accepted_metric_points_total[5m]))",
+          "expr": "sum(rate(infinobridge_otelcol_receiver_accepted_metric_points_total{receiver!=\"prometheus\"}[5m]))",
           "legendFormat": "metrics",
           "refId": "B"
         },
@@ -485,7 +500,7 @@
     },
     {
       "id": 12,
-      "title": "Exported to NATS by the collector",
+      "title": "OTel Collector — exported to NATS JetStream",
       "type": "timeseries",
       "datasource": {
         "type": "prometheus",
@@ -496,7 +511,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 4
+        "y": 6
       },
       "fieldConfig": {
         "defaults": {
@@ -567,7 +582,7 @@
     },
     {
       "id": 13,
-      "title": "Messages received by infino-otel (from NATS)",
+      "title": "Infino-OTel Daemon — received from NATS JetStream",
       "type": "timeseries",
       "datasource": {
         "type": "prometheus",
@@ -578,7 +593,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 12
+        "y": 14
       },
       "fieldConfig": {
         "defaults": {
@@ -631,7 +646,7 @@
     },
     {
       "id": 14,
-      "title": "Rows appended to Infino",
+      "title": "Infino-OTel Daemon — rows appended to Infino Cloud",
       "type": "timeseries",
       "datasource": {
         "type": "prometheus",
@@ -642,7 +657,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 12
+        "y": 14
       },
       "fieldConfig": {
         "defaults": {
@@ -701,12 +716,12 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "The 1:1 in/out comparison. When the bridge keeps up the two track each other; when Infino is the bottleneck 'appended' lags 'received' and the NATS backlog (top row) climbs.",
+      "description": "Rows received vs rows appended. The lines track each other when the bridge keeps up; a widening gap means Infino is the bottleneck.",
       "gridPos": {
         "h": 8,
         "w": 24,
         "x": 0,
-        "y": 20
+        "y": 22
       },
       "fieldConfig": {
         "defaults": {
@@ -777,34 +792,29 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 28
+        "y": 30
       }
     },
     {
       "id": 21,
-      "title": "Batch size percentiles — daemon (Arrow bytes)",
-      "type": "timeseries",
+      "title": "Batch size distribution — daemon (Arrow bytes)",
+      "type": "heatmap",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Bytes per flushed Infino batch, per signal (histogram quantiles). Bucket edges are coarse (1k/10k/100k/1M/10M), so the median is an estimate.",
+      "description": "Bytes per flushed Infino batch, all signals — batches per 5-minute window per size band (log scale).",
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 29
+        "y": 31
       },
       "fieldConfig": {
         "defaults": {
           "custom": {
-            "fillOpacity": 10,
-            "lineWidth": 1,
-            "spanNulls": true,
-            "stacking": {
-              "enabled": false,
-              "mode": "none"
-            }
+            "hideFrom": false,
+            "textAlign": "auto"
           },
           "mappings": [],
           "thresholds": {
@@ -821,15 +831,39 @@
         "overrides": []
       },
       "options": {
-        "legend": {
-          "calcs": [],
-          "displayMode": "list",
-          "placement": "bottom",
-          "showLegend": true
+        "calculate": false,
+        "cellGap": 0,
+        "color": {
+          "exponent": 0.5,
+          "mode": "scheme",
+          "reverse": false,
+          "scheme": "Turbo",
+          "steps": 64
         },
+        "exemplars": {
+          "colorMode": "alpha"
+        },
+        "legend": {
+          "show": false
+        },
+        "rowHeight": 0.9,
         "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
+          "mode": "single",
+          "showColorScale": true,
+          "yHistogram": false
+        },
+        "xAxis": {
+          "axisPlacement": "auto"
+        },
+        "yAxis": {
+          "axisPlacement": "auto",
+          "unit": "bytes",
+          "reverse": false,
+          "reversePalette": true,
+          "scale": {
+            "type": "log",
+            "base": 10
+          }
         }
       },
       "targets": [
@@ -838,55 +872,34 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "histogram_quantile(0.5, sum by (le, signal) (rate(infinobridge_infino_otel_batch_bytes_bucket[5m])))",
-          "legendFormat": "p50 {{signal}}",
+          "editorMode": "code",
+          "expr": "sum by (le) (rate(infinobridge_infino_otel_batch_bytes_bucket[5m])) * 300",
+          "format": "heatmap",
+          "legendFormat": "{{le}}",
           "refId": "A"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "expr": "histogram_quantile(0.9, sum by (le, signal) (rate(infinobridge_infino_otel_batch_bytes_bucket[5m])))",
-          "legendFormat": "p90 {{signal}}",
-          "refId": "B"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "expr": "histogram_quantile(0.99, sum by (le, signal) (rate(infinobridge_infino_otel_batch_bytes_bucket[5m])))",
-          "legendFormat": "p99 {{signal}}",
-          "refId": "C"
         }
       ]
     },
     {
       "id": 22,
-      "title": "Batch size percentiles — collector (bytes)",
-      "type": "timeseries",
+      "title": "Batch size distribution — collector (bytes)",
+      "type": "heatmap",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Bytes per batch sent by the collector's batch processor (aggregate; the collector does not label by signal). Producer-side view of message sizing.",
+      "description": "Bytes per batch the collector sends to NATS — sends per 5-minute window per size band (log scale).",
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 29
+        "y": 31
       },
       "fieldConfig": {
         "defaults": {
           "custom": {
-            "fillOpacity": 10,
-            "lineWidth": 1,
-            "spanNulls": true,
-            "stacking": {
-              "enabled": false,
-              "mode": "none"
-            }
+            "hideFrom": false,
+            "textAlign": "auto"
           },
           "mappings": [],
           "thresholds": {
@@ -903,15 +916,39 @@
         "overrides": []
       },
       "options": {
-        "legend": {
-          "calcs": [],
-          "displayMode": "list",
-          "placement": "bottom",
-          "showLegend": true
+        "calculate": false,
+        "cellGap": 0,
+        "color": {
+          "exponent": 0.5,
+          "mode": "scheme",
+          "reverse": false,
+          "scheme": "Turbo",
+          "steps": 64
         },
+        "exemplars": {
+          "colorMode": "alpha"
+        },
+        "legend": {
+          "show": false
+        },
+        "rowHeight": 0.9,
         "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
+          "mode": "single",
+          "showColorScale": true,
+          "yHistogram": false
+        },
+        "xAxis": {
+          "axisPlacement": "auto"
+        },
+        "yAxis": {
+          "axisPlacement": "auto",
+          "unit": "bytes",
+          "reverse": false,
+          "reversePalette": true,
+          "scale": {
+            "type": "log",
+            "base": 10
+          }
         }
       },
       "targets": [
@@ -920,55 +957,34 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "histogram_quantile(0.5, sum by (le) (rate(infinobridge_otelcol_processor_batch_batch_send_size_bytes_bucket[5m])))",
-          "legendFormat": "p50",
+          "editorMode": "code",
+          "expr": "sum by (le) (rate(infinobridge_otelcol_processor_batch_batch_send_size_bytes_bucket[5m])) * 300",
+          "format": "heatmap",
+          "legendFormat": "{{le}}",
           "refId": "A"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "expr": "histogram_quantile(0.9, sum by (le) (rate(infinobridge_otelcol_processor_batch_batch_send_size_bytes_bucket[5m])))",
-          "legendFormat": "p90",
-          "refId": "B"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "expr": "histogram_quantile(0.99, sum by (le) (rate(infinobridge_otelcol_processor_batch_batch_send_size_bytes_bucket[5m])))",
-          "legendFormat": "p99",
-          "refId": "C"
         }
       ]
     },
     {
       "id": 23,
-      "title": "Batch rows percentiles — daemon",
-      "type": "timeseries",
+      "title": "Batch rows distribution — daemon",
+      "type": "heatmap",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Rows per flushed Infino batch, per signal (histogram quantiles).",
+      "description": "Rows per flushed Infino batch, all signals — batches per 5-minute window per row-count band (log scale).",
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 37
+        "y": 39
       },
       "fieldConfig": {
         "defaults": {
           "custom": {
-            "fillOpacity": 10,
-            "lineWidth": 1,
-            "spanNulls": true,
-            "stacking": {
-              "enabled": false,
-              "mode": "none"
-            }
+            "hideFrom": false,
+            "textAlign": "auto"
           },
           "mappings": [],
           "thresholds": {
@@ -980,20 +996,44 @@
               }
             ]
           },
-          "unit": "none"
+          "unit": "short"
         },
         "overrides": []
       },
       "options": {
-        "legend": {
-          "calcs": [],
-          "displayMode": "list",
-          "placement": "bottom",
-          "showLegend": true
+        "calculate": false,
+        "cellGap": 0,
+        "color": {
+          "exponent": 0.5,
+          "mode": "scheme",
+          "reverse": false,
+          "scheme": "Turbo",
+          "steps": 64
         },
+        "exemplars": {
+          "colorMode": "alpha"
+        },
+        "legend": {
+          "show": false
+        },
+        "rowHeight": 0.9,
         "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
+          "mode": "single",
+          "showColorScale": true,
+          "yHistogram": false
+        },
+        "xAxis": {
+          "axisPlacement": "auto"
+        },
+        "yAxis": {
+          "axisPlacement": "auto",
+          "unit": "short",
+          "reverse": false,
+          "reversePalette": true,
+          "scale": {
+            "type": "log",
+            "base": 10
+          }
         }
       },
       "targets": [
@@ -1002,27 +1042,11 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "histogram_quantile(0.5, sum by (le, signal) (rate(infinobridge_infino_otel_batch_rows_bucket[5m])))",
-          "legendFormat": "p50 {{signal}}",
+          "editorMode": "code",
+          "expr": "sum by (le) (rate(infinobridge_infino_otel_batch_rows_bucket[5m])) * 300",
+          "format": "heatmap",
+          "legendFormat": "{{le}}",
           "refId": "A"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "expr": "histogram_quantile(0.9, sum by (le, signal) (rate(infinobridge_infino_otel_batch_rows_bucket[5m])))",
-          "legendFormat": "p90 {{signal}}",
-          "refId": "B"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "expr": "histogram_quantile(0.99, sum by (le, signal) (rate(infinobridge_infino_otel_batch_rows_bucket[5m])))",
-          "legendFormat": "p99 {{signal}}",
-          "refId": "C"
         }
       ]
     },
@@ -1039,7 +1063,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 37
+        "y": 39
       },
       "fieldConfig": {
         "defaults": {
@@ -1107,34 +1131,29 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 45
+        "y": 47
       }
     },
     {
       "id": 31,
-      "title": "Infino append ACK latency (external)",
-      "type": "timeseries",
+      "title": "Infino append ACK latency distribution (external)",
+      "type": "heatmap",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Time for Infino to acknowledge an append, per signal (histogram quantiles). This is the external Infino Cloud round-trip; timeouts here are where intermittent slow appends show up.",
+      "description": "How long Infino Cloud takes to acknowledge an append — appends per 5-minute window per latency band. Persistent cells in the upper bands mean Infino Cloud is slow.",
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 46
+        "y": 48
       },
       "fieldConfig": {
         "defaults": {
           "custom": {
-            "fillOpacity": 10,
-            "lineWidth": 1,
-            "spanNulls": true,
-            "stacking": {
-              "enabled": false,
-              "mode": "none"
-            }
+            "hideFrom": false,
+            "textAlign": "auto"
           },
           "mappings": [],
           "thresholds": {
@@ -1151,17 +1170,38 @@
         "overrides": []
       },
       "options": {
-        "legend": {
-          "calcs": [
-            "max"
-          ],
-          "displayMode": "table",
-          "placement": "bottom",
-          "showLegend": true
+        "calculate": false,
+        "cellGap": 0,
+        "color": {
+          "exponent": 0.5,
+          "mode": "scheme",
+          "reverse": false,
+          "scheme": "Turbo",
+          "steps": 64
         },
+        "exemplars": {
+          "colorMode": "alpha"
+        },
+        "legend": {
+          "show": false
+        },
+        "rowHeight": 0.9,
         "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
+          "mode": "single",
+          "showColorScale": true,
+          "yHistogram": false
+        },
+        "xAxis": {
+          "axisPlacement": "auto"
+        },
+        "yAxis": {
+          "axisPlacement": "auto",
+          "unit": "s",
+          "reverse": false,
+          "reversePalette": true,
+          "scale": {
+            "type": "linear"
+          }
         }
       },
       "targets": [
@@ -1170,27 +1210,11 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "histogram_quantile(0.5, sum by (le, signal) (rate(infinobridge_infino_otel_infino_append_duration_seconds_bucket[5m])))",
-          "legendFormat": "p50 {{signal}}",
+          "editorMode": "code",
+          "expr": "sum by (le) (rate(infinobridge_infino_otel_infino_append_duration_seconds_bucket[5m])) * 300",
+          "format": "heatmap",
+          "legendFormat": "{{le}}",
           "refId": "A"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "expr": "histogram_quantile(0.9, sum by (le, signal) (rate(infinobridge_infino_otel_infino_append_duration_seconds_bucket[5m])))",
-          "legendFormat": "p90 {{signal}}",
-          "refId": "B"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "expr": "histogram_quantile(0.99, sum by (le, signal) (rate(infinobridge_infino_otel_infino_append_duration_seconds_bucket[5m])))",
-          "legendFormat": "p99 {{signal}}",
-          "refId": "C"
         }
       ]
     },
@@ -1207,7 +1231,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 46
+        "y": 48
       },
       "fieldConfig": {
         "defaults": {
@@ -1260,100 +1284,18 @@
     },
     {
       "id": 33,
-      "title": "Collector gRPC export duration (internal)",
-      "type": "timeseries",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-      },
-      "description": "Duration of the collector's internal OTLP Export RPC, per signal (histogram quantiles). Covers the collector's own receive-to-export hop.",
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 0,
-        "y": 54
-      },
-      "fieldConfig": {
-        "defaults": {
-          "custom": {
-            "fillOpacity": 10,
-            "lineWidth": 1,
-            "spanNulls": true,
-            "stacking": {
-              "enabled": false,
-              "mode": "none"
-            }
-          },
-          "mappings": [],
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "green",
-                "value": null
-              }
-            ]
-          },
-          "unit": "s"
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "calcs": [],
-          "displayMode": "list",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      },
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "expr": "histogram_quantile(0.5, sum by (le) (rate(infinobridge_rpc_server_call_duration_bucket{rpc_system_name=\"grpc\",rpc_response_status_code=\"OK\"}[5m])))",
-          "legendFormat": "p50",
-          "refId": "A"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "expr": "histogram_quantile(0.9, sum by (le) (rate(infinobridge_rpc_server_call_duration_bucket{rpc_system_name=\"grpc\",rpc_response_status_code=\"OK\"}[5m])))",
-          "legendFormat": "p90",
-          "refId": "B"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "expr": "histogram_quantile(0.99, sum by (le) (rate(infinobridge_rpc_server_call_duration_bucket{rpc_system_name=\"grpc\",rpc_response_status_code=\"OK\"}[5m])))",
-          "legendFormat": "p99",
-          "refId": "C"
-        }
-      ]
-    },
-    {
-      "id": 34,
-      "title": "End-to-end message age distribution (collector ingest → Infino append)",
+      "title": "Collector gRPC export duration distribution (internal)",
       "type": "heatmap",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Distribution of the age of the oldest record in each appended batch: from the collector's ingest stamp (observed_timestamp) to the durable Infino append. Covers the collector hop, NATS queueing, transcode and batching — everything the append-duration panel excludes. Each cell is the count of rows per 5-minute window whose age fell in that y-axis band (seconds); band counts are derived from the cumulative le series by the datasource's heatmap format, so there is no quantile interpolation — a single-number p99 over this histogram would interpolate linearly inside each band and can mislead when samples are sparse. A cluster of cells just past the 600 s band is the expected signature of an append watchdog timeout: the messages sit un-acked for ACK_WAIT_S (600 s) before JetStream redelivers them. Currently logs-only (the metrics/traces schemas carry no observed-time field); assumes roughly synchronized clocks between the collector's host and the daemon's.",
+      "description": "How long the collector takes to export each OTLP request it receives — RPCs per 5-minute window per duration band.",
       "gridPos": {
         "h": 8,
         "w": 12,
-        "x": 12,
-        "y": 54
+        "x": 0,
+        "y": 56
       },
       "fieldConfig": {
         "defaults": {
@@ -1393,8 +1335,8 @@
         },
         "rowHeight": 0.9,
         "tooltip": {
-          "mode": "default",
-          "showColorScale": false,
+          "mode": "single",
+          "showColorScale": true,
           "yHistogram": false
         },
         "xAxis": {
@@ -1402,7 +1344,96 @@
         },
         "yAxis": {
           "axisPlacement": "auto",
-          "reversePalette": true
+          "unit": "s",
+          "reverse": false,
+          "reversePalette": true,
+          "scale": {
+            "type": "linear"
+          }
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (le) (rate(infinobridge_rpc_server_call_duration_bucket{rpc_system_name=\"grpc\",rpc_response_status_code=\"OK\"}[5m])) * 300",
+          "format": "heatmap",
+          "legendFormat": "{{le}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 34,
+      "title": "End-to-end message age distribution (collector ingest → Infino append)",
+      "type": "heatmap",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "description": "How long each log record waits from collector ingest to durable append in Infino — rows per 5-minute window per age band. Cells past the 600 s band are messages held for redelivery after a timeout. Logs only.",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 56
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "hideFrom": false,
+            "textAlign": "auto"
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "options": {
+        "calculate": false,
+        "cellGap": 0,
+        "color": {
+          "exponent": 0.5,
+          "mode": "scheme",
+          "reverse": false,
+          "scheme": "Turbo",
+          "steps": 64
+        },
+        "exemplars": {
+          "colorMode": "alpha"
+        },
+        "legend": {
+          "show": false
+        },
+        "rowHeight": 0.9,
+        "tooltip": {
+          "mode": "single",
+          "showColorScale": true,
+          "yHistogram": false
+        },
+        "xAxis": {
+          "axisPlacement": "auto"
+        },
+        "yAxis": {
+          "axisPlacement": "auto",
+          "unit": "s",
+          "reverse": false,
+          "reversePalette": true,
+          "scale": {
+            "type": "linear"
+          }
         }
       },
       "targets": [
@@ -1427,7 +1458,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 62
+        "y": 64
       }
     },
     {
@@ -1438,12 +1469,12 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Infino append errors, per second, by type: 503 (transient, retried), 413 (batch too large, split), timeout (watchdog fired, un-acked for redelivery), conflict, other.",
+      "description": "Infino append errors per second by type: 503 = transient (retried), 413 = batch too large (split), timeout = left for redelivery, conflict, other.",
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 63
+        "y": 65
       },
       "fieldConfig": {
         "defaults": {
@@ -1504,12 +1535,12 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Messages that failed to decode (bad proto / unknown signal), per second, per signal. Poison messages: acked and skipped, not redelivered.",
+      "description": "Messages that failed to decode, per second, per signal. These are acked and skipped, not redelivered.",
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 63
+        "y": 65
       },
       "fieldConfig": {
         "defaults": {
@@ -1573,7 +1604,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 71
+        "y": 73
       },
       "fieldConfig": {
         "defaults": {
@@ -1684,7 +1715,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 71
+        "y": 73
       },
       "fieldConfig": {
         "defaults": {
@@ -1743,7 +1774,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 79
+        "y": 81
       }
     },
     {
@@ -1759,7 +1790,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 80
+        "y": 82
       },
       "fieldConfig": {
         "defaults": {
@@ -1832,7 +1863,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 80
+        "y": 82
       },
       "fieldConfig": {
         "defaults": {
@@ -1916,7 +1947,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 88
+        "y": 90
       },
       "fieldConfig": {
         "defaults": {
@@ -1991,7 +2022,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 88
+        "y": 90
       },
       "fieldConfig": {
         "defaults": {
@@ -2059,12 +2090,12 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Server-side wire throughput from NATS /varz (gnatsd_varz_in_bytes / gnatsd_varz_out_bytes). Distinct from the daemon's post-decode Arrow-byte throughput (see 'Byte throughput: received vs appended').",
+      "description": "Wire throughput on the NATS server. (Distinct from the decoded byte throughput in 'Byte throughput: received vs appended'.)",
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 96
+        "y": 98
       },
       "fieldConfig": {
         "defaults": {

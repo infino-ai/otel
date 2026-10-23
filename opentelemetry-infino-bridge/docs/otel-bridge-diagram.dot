@@ -1,0 +1,30 @@
+// Data plane of the OpenTelemetry → Infino bridge.
+//
+// Rendered into the Grafana dashboard template's overview panel by
+// tools/render_dashboard_diagram.py (requires graphviz's `dot` at build
+// time). Colors are theme-agnostic: light nodes with a mid-gray border
+// read well on both Grafana's dark and light themes, and the transparent
+// background blends with any panel.
+
+digraph bridge {
+  rankdir = LR;
+  bgcolor = "transparent";
+
+  node [shape = box,
+        style = "rounded,filled",
+        fillcolor = "#f2f4f8",
+        color = "#8a93a2",
+        fontname = "Helvetica",
+        fontsize = 14,
+        fontcolor = "#1a1a1a",
+        margin = "0.18,0.10",
+        penwidth = 1.5];
+  edge [color = "#8a93a2",
+        penwidth = 1.5,
+        arrowsize = 0.8,
+        fontname = "Helvetica",
+        fontsize = 12,
+        fontcolor = "#8a93a2"];
+
+  "Application metrics" -> "OTel Collector" -> "NATS JetStream" -> "Infino-OTel Daemon" -> "Infino Cloud";
+}
