@@ -15,6 +15,7 @@ Metrics exposed (see DESIGN.md "Metrics endpoint"):
 - ``infino_otel_batch_rows{signal}`` — histogram, rows per flushed batch
 - ``infino_otel_batch_bytes{signal}`` — histogram, exact Arrow bytes per flushed batch
 - ``infino_otel_infino_append_duration_seconds{signal}`` — histogram
+- ``infino_otel_message_age_seconds{signal}`` — histogram, end-to-end age (collector ingest to durable append; logs only — the metrics/traces schemas carry no observed-time field)
 - ``infino_otel_infino_rows_appended_total{signal}`` — counter
 - ``infino_otel_infino_bytes_appended_total{signal}`` — counter
 - ``infino_otel_infino_appends_total{signal}`` — counter
@@ -66,6 +67,17 @@ BATCH_BYTES_BUCKETS = (
 )
 APPEND_DURATION_BUCKETS = (
     0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
+)
+# End-to-end message age spans sub-second (healthy) to the better part of an
+# hour when a backlog drains (redelivered old messages), so the tail is long.
+# The tail is deliberately fine-grained from 600 s to 3600 s: a watchdog
+# timeout abandons the messages to JetStream redelivery after ACK_WAIT_S
+# (600 s), so real ages cluster just past 600 s — a single 600→1800 bucket
+# would make any quantile interpolation over it (p90/p99 on the dashboard)
+# read ~1200 s for a true ~650 s age. Keep bands ≤ 300 s wide there.
+MESSAGE_AGE_BUCKETS = (
+    0.1, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0,
+    600.0, 900.0, 1200.0, 1500.0, 1800.0, 2400.0, 3000.0, 3600.0,
 )
 
 # Matches a ``*_created`` sample line and captures its numeric value.
@@ -126,6 +138,19 @@ class Metrics:
             registry=self._registry,
         )
         self._batch_bytes = {sig: _batch_bytes.labels(signal=sig) for sig in SIGNALS}
+
+        # End-to-end message age (see sink._note_message_age): observed
+        # directly from the sink's append thread — prometheus_client
+        # instruments are thread-safe, so no poller round-trip is needed.
+        _message_age = Histogram(
+            "infino_otel_message_age_seconds",
+            "End-to-end message age: collector ingest (observed_timestamp) "
+            "to durable Infino append; logs only",
+            ["signal"],
+            buckets=MESSAGE_AGE_BUCKETS,
+            registry=self._registry,
+        )
+        self._message_age = {sig: _message_age.labels(signal=sig) for sig in SIGNALS}
 
         # Infino append latency + volume.
         _append_duration = Histogram(
@@ -304,6 +329,15 @@ class Metrics:
         per-batch values (the batcher only keeps cumulative totals).
         """
         self._pending_batch_records[signal].append((rows, bytes_))
+
+    def record_message_age(self, signal: str, age_s: float) -> None:
+        """Observe one appended batch's end-to-end message age.
+
+        Called from the sink's append executor thread; prometheus_client
+        instruments are thread-safe, so this observes directly rather than
+        queuing for the poller.
+        """
+        self._message_age[signal].observe(age_s)
 
     # ------------------------------------------------------------------
     # Polling

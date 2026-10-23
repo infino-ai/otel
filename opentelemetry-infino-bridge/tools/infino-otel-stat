@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""infino-otel-stat: a vmstat-style realtime monitor for the daemon.
+"""infino-otel-stat: a vmstat-style realtime monitor for the bridge.
 
-Polls the daemon's Prometheus ``/metrics`` endpoint every N seconds (default
+Polls a Prometheus ``/metrics`` endpoint every N seconds (default
 5, minimum 1) and prints a one-line-per-sample table of rolling rates:
 
 - current time (HH:MM:SS)
@@ -69,9 +69,11 @@ import time
 import urllib.request
 from datetime import datetime
 
-# Default Prometheus endpoint. The daemon binds 0.0.0.0 inside the container;
-# from the host the compose port mapping exposes it on localhost:8080.
-DEFAULT_URL = "http://127.0.0.1:8080/metrics"
+# Default Prometheus endpoint. The collector's aggregated metrics view
+# (otel-collector-metrics.yaml) is exposed on 0.0.0.0:9464; from the host the
+# compose port mapping exposes it on localhost:9464. Works unmodified against
+# the daemon's own (unprefixed) endpoint too.
+DEFAULT_URL = "http://127.0.0.1:9464/metrics"
 DEFAULT_INTERVAL = 5.0
 MIN_INTERVAL = 1.0
 REQUEST_TIMEOUT = 3.0
@@ -141,6 +143,16 @@ def _fetch(url: str) -> str:
         return r.read().decode("utf-8", errors="replace")
 
 
+def _strip_aggregation_prefix(text: str) -> str:
+    """Remove the collector's ``infinobridge_`` metric-name prefix.
+
+    The aggregated metrics view (otel-collector-metrics.yaml) re-serves every
+    metric under an ``infinobridge_`` namespace; stripping it lets the tool
+    parse that view and the daemon's own endpoint identically.
+    """
+    return re.sub(r"(?m)^infinobridge_", "", text)
+
+
 def _sum_counter(text: str, name: str) -> float:
     """Sum the value of every sample line for ``name`` (all label sets)."""
     pattern = re.compile(r"^" + re.escape(name) + r"\{[^}]*\} (-?[0-9.eE+]+)\s*$")
@@ -154,7 +166,7 @@ def _sum_counter(text: str, name: str) -> float:
 
 def _read(url: str) -> dict:
     """Fetch /metrics and reduce it to the values we display."""
-    text = _fetch(url)
+    text = _strip_aggregation_prefix(_fetch(url))
     return {
         "received": _sum_counter(text, RATE_METRICS["received"]),
         "rows_received": _sum_counter(text, RATE_METRICS["rows_received"]),
@@ -331,7 +343,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--url",
         default=DEFAULT_URL,
-        help=f"daemon /metrics URL (default {DEFAULT_URL})",
+        help=f"metrics URL, daemon or aggregated (default {DEFAULT_URL})",
     )
     parser.add_argument(
         "--count",

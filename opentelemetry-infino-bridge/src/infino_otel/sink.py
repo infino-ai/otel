@@ -24,9 +24,11 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass
+from typing import Callable
 
 import infino
 import pyarrow as pa
+import pyarrow.compute as pc
 
 logger = logging.getLogger(__name__)
 
@@ -103,6 +105,7 @@ class InfinoSink:
         max_retries: int = DEFAULT_MAX_RETRIES,
         base_delay: float = DEFAULT_BASE_DELAY,
         max_delay: float = DEFAULT_MAX_DELAY,
+        message_age_hook: Callable[[float], None] | None = None,
     ) -> None:
         self._db = db
         self._table_name = table_name
@@ -113,6 +116,11 @@ class InfinoSink:
         self._max_retries = max_retries
         self._base_delay = base_delay
         self._max_delay = max_delay
+        # Called once per successful batch append with the end-to-end age of
+        # the batch's oldest row (see _note_message_age). Plain attribute so
+        # it can be wired after construction: main() builds the sinks before
+        # the Metrics object exists.
+        self.message_age_hook: Callable[[float], None] | None = message_age_hook
         self._table: infino.Table | None = None
         self.stats = SinkStats()
         # Monotonic timestamp of the last sustained-failure log line; 0.0 means
@@ -160,6 +168,31 @@ class InfinoSink:
             self._note_append_failure()
             raise
         self._note_append_success()
+
+    def _note_message_age(self, batch: pa.Table) -> None:
+        """Report the end-to-end age of ``batch``'s oldest row, if known.
+
+        Rows carry ``observed_timestamp`` — when the collector received them
+        (ns since epoch). The age (durable-append time − that stamp) is the
+        full internal pipeline latency: collector hop, NATS queueing,
+        transcode, batching, and the append itself. Logs only (the
+        metrics/traces schemas carry no observed-time field), and assumes
+        roughly synchronized clocks between the collector's host and ours —
+        negative ages (our clock behind) are clamped to 0.
+
+        One observation per batch: the oldest row is the operationally
+        meaningful figure (how long the longest-waiting record waited).
+        Called from the append executor thread.
+        """
+        hook = self.message_age_hook
+        if hook is None or "observed_timestamp" not in batch.column_names:
+            return
+        oldest = pc.min(batch.column("observed_timestamp"))
+        oldest_ns = oldest.as_py() if oldest is not None else None
+        if oldest_ns is None:  # every row null: no usable ingest stamp
+            return
+        age_s = (time.time_ns() - int(oldest_ns)) / 1e9
+        hook(max(0.0, age_s))
 
     def _note_append_success(self) -> None:
         self.stats.consecutive_append_failures = 0
@@ -247,6 +280,9 @@ class InfinoSink:
                 self.stats.bytes_appended += batch.nbytes
                 self.stats.last_append_duration_s = elapsed
                 self.stats.last_error = None
+                # After the stats: the age covers this append, so it is only
+                # known once the append has durably succeeded.
+                self._note_message_age(batch)
                 return
             except infino.ConflictError as e:
                 # Concurrent write won the race. Not expected with one writer

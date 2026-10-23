@@ -80,6 +80,10 @@ def _build_log_payload(inp: dict) -> bytes:
     sl = rl.scope_logs.add()
     lr = sl.log_records.add()
     lr.time_unix_nano = TS_NANO
+    # Ingest stamp: the collector fills this in production; without it the
+    # observed_timestamp column is all-null and the message-age hook (and
+    # this smoke's assertion on it) would never fire.
+    lr.observed_time_unix_nano = time.time_ns()
     lr.body.string_value = inp["body"]
     lr.severity_number = inp["severity"]
     lr.trace_id = inp["trace_id"]
@@ -289,6 +293,17 @@ def smoke():
                   f"trace={r['trace_id'][:8]}… resource={r['resource']}")
 
         print("\nE2E INTEGRITY OK", flush=True)
+
+        # 4. The end-to-end message-age histogram observed the appends (the
+        # hook fires on the append executor thread, so the daemon must still
+        # be alive here to fetch /metrics).
+        age_count = _metric_value(
+            _fetch_metrics(prom_port),
+            'infino_otel_message_age_seconds_count{signal="logs"}',
+        )
+        assert age_count >= 1, "message-age histogram observed no appends"
+        print(f"[smoke] message-age histogram observed {age_count:g} appends",
+              flush=True)
 
         # --- Graceful shutdown: SIGTERM the daemon, expect clean exit -----
         proc.send_signal(signal.SIGTERM)

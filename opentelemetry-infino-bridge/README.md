@@ -2,12 +2,7 @@
 
 Bridge OpenTelemetry streams (logs, metrics, traces) into [Infino](https://infino.ai) via NATS JetStream.
 
-```
-OTel entities ──OTLP──► OTel Collector ──NATS JetStream──► infino-otel daemon ──► Infino
-                          (collector)        (nats)                                otel_logs
-                                                                                   otel_metrics
-                                                                                   otel_traces
-```
+![OpenTelemetry to Infino Bridge data plane](docs/otel-bridge-diagram.svg)
 
 The reference `docker-compose.yml` runs three services: a standalone
 `nats` (JetStream), the `infino-otel` daemon (consumes the OTel subjects,
@@ -311,10 +306,11 @@ All configuration is via environment variables (set in `.env` for compose, or
 | Variable | Default | Description |
 | -------- | ------- | ----------- |
 | `NATS_URL` | `nats://localhost` | NATS connection URL. Under compose this is hard-coded to `nats://nats` in `docker-compose.yml`, so setting it in `.env` has no effect there. |
-| `PROMETHEUS_PORT` | `8080` | Prometheus `/metrics` HTTP port. |
+| `PROMETHEUS_PORT` | `9464` | Host port for the collector's aggregated Prometheus metrics view (all bridge metrics, prefixed `infinobridge_`). The daemon's own endpoint stays internal on `:8080`. |
 | `OTEL_GRPC_PORT` | `4317` | OTLP/gRPC ingest port (compose only). |
 | `OTEL_HTTP_PORT` | `4318` | OTLP/HTTP ingest port (compose only). |
-| `OTELCOL_METRICS_PORT` | `8888` | Host port mapped to the OTel Collector's Prometheus endpoint (compose only). The collector always binds `:8888` inside its container; this changes only the host side of the mapping. |
+| `OTELCOL_METRICS_PORT` | `8888` | The collector's internal telemetry reader (no host mapping; scraped internally by the aggregated view). |
+| `NATS_EXPORTER_METRICS_PORT` | `7777` | The prometheus-nats-exporter sidecar's endpoint (no host mapping; scraped internally by the aggregated view). |
 
 ### Backpressure and batching
 
@@ -356,23 +352,26 @@ rebuilds. For Infino Cloud, only the NATS JetStream queue is stored locally.
 
 ## Monitoring
 
-The daemon exposes Prometheus metrics on `PROMETHEUS_PORT` (default `8080`):
+The daemon exposes Prometheus metrics internally on port `8080`:
 
 ```
-curl http://localhost:8080/metrics
+docker compose exec infino-otel python3 -c \
+  'import urllib.request; print(urllib.request.urlopen("http://127.0.0.1:8080/metrics").read().decode())' | head
 ```
 
-The OTel Collector also exposes its own internal Prometheus endpoint on
-`OTELCOL_METRICS_PORT` (default `8888`):
+The OTel Collector exposes its own internal Prometheus endpoint on `:8888`:
 
 ```
-curl http://localhost:8888/metrics
+docker compose exec collector sh -c 'wget -qO- http://127.0.0.1:8888/metrics | head'  # distroless: use the aggregated view below instead
 ```
 
-This is distinct from the daemon's endpoint: it reports the collector's
-`otelcol_receiver_accepted_*` / `otelcol_exporter_sent_*` counters — the
-upstream OTLP boundary (what the collector accepted from your clients vs. what
-it forwarded to NATS), useful for accounting losses at the ingest edge.
+Neither is published to the host by the compose stack. These are distinct
+from the aggregated view below: the daemon's reports its per-signal bridge
+counters; the collector's reports `otelcol_receiver_accepted_*` /
+`otelcol_exporter_sent_*` — the upstream OTLP boundary (what the collector
+accepted from your clients vs. what it forwarded to NATS), useful for
+accounting losses at the ingest edge. For the consolidated, host-facing view
+see the next section, "Monitoring the OpenTelemetry to Infino Bridge".
 
 Key metrics (all carry a `signal` label: `logs` / `metrics` / `traces`):
 
@@ -382,6 +381,7 @@ Key metrics (all carry a `signal` label: `logs` / `metrics` / `traces`):
 | `infino_otel_batch_rows` | histogram | Rows per flushed batch. |
 | `infino_otel_batch_bytes` | histogram | Arrow bytes per flushed batch. |
 | `infino_otel_infino_append_duration_seconds` | histogram | Infino append latency. |
+| `infino_otel_message_age_seconds` | histogram | End-to-end message age: collector ingest (`observed_timestamp`) to durable Infino append. Logs only — the metrics/traces schemas carry no observed-time field. Assumes roughly synchronized clocks between the collector's host and the daemon's. |
 | `infino_otel_infino_rows_appended_total` | counter | Rows written to Infino. |
 | `infino_otel_infino_bytes_appended_total` | counter | Bytes written to Infino. |
 | `infino_otel_infino_retries_total` | counter | Transient 503 retries. |
@@ -438,23 +438,134 @@ With the xmit chain in place, expect the two lines to be **concurrently
 non-zero** while a backlog drains (that was the whole point); alternating
 burst/zero samples indicate a serialization somewhere upstream of the chain.
 
-Run it from the host (the compose port mapping exposes `/metrics` on `:8080`):
+Run it from the host against the aggregated metrics view (the compose port
+mapping exposes it on `:9464`):
 
 ```sh
 python3 tools/infino-otel-stat                # every 5s, until Ctrl-C
 python3 tools/infino-otel-stat -n 1           # every 1s (min)
 python3 tools/infino-otel-stat --count 60     # stop after 60 samples
-python3 tools/infino-otel-stat --url http://host:8080/metrics
+python3 tools/infino-otel-stat --url http://host:9464/metrics
 ```
 
-Or from inside the container (the tool is installed in the image as
-`infino-otel-stat`):
+The tool also understands the daemon's own (unprefixed) endpoint, e.g. from
+inside the container, where the tool is installed as `infino-otel-stat`:
 
 ```sh
 docker compose exec infino-otel infino-otel-stat -n 1
 ```
 
 The tool is stdlib-only (no third-party deps to install).
+
+## Monitoring the OpenTelemetry to Infino Bridge
+
+The `infino-otel-stat` CLI above is a point-in-time view. For continuous,
+historical monitoring, Prometheus + Grafana covers the whole pipeline:
+message flow per OTLP signal (logs / metrics / traces) at each hop —
+received by the collector → exported to NATS → fetched by the daemon →
+appended to Infino — plus batch sizes, Infino append latency, error and
+retry rates, and NATS server health.
+
+### The data-plane diagram
+
+The diagram at the top of this README — and inside the Grafana dashboard's
+Message flow section — is rendered from `docs/otel-bridge-diagram.dot`. Edit
+the DOT, then run `python3 tools/render_dashboard_diagram.py` (requires
+graphviz) to regenerate `docs/otel-bridge-diagram.svg` and the dashboard's
+diagram panel in one step.
+
+### What Prometheus scrapes
+
+One endpoint covers the whole pipeline. The collector runs a second config
+(`otel/otel-collector-metrics.yaml`) that:
+
+1. scrapes the daemon (`infino-otel:8080`), nats-exporter
+   (`nats-exporter:7777`), and its own internal telemetry reader
+   (`localhost:8888`) on the internal docker network;
+2. re-serves everything as a single aggregated Prometheus view on
+   `0.0.0.0:9464`, with every metric prefixed `infinobridge_` (via the
+   prometheus exporter's `namespace`) so nothing collides with the metrics
+   already in your stack.
+
+Compose publishes that one view on the host via `PROMETHEUS_PORT`
+(default 9464); the daemon's, collector's, and nats-exporter's own endpoints
+stay internal. NATS's 8222 monitoring port stays internal too — only the
+exporter talks to it.
+
+Point your Prometheus at it:
+
+```yaml
+scrape_configs:
+  - job_name: infino-bridge
+    static_configs: [{ targets: ['<host>:9464'] }]
+```
+
+Metric names on the aggregated view are the source names with the
+`infinobridge_` prefix — `infinobridge_infino_otel_messages_received_total`,
+`infinobridge_gnatsd_varz_in_msgs`, `infinobridge_otelcol_exporter_sent_log_records_total`,
+etc. (counters re-exposed through the collector gain a Prometheus `_total`
+suffix).
+
+Two things to know about labels and windows:
+
+- The bridge's internal scrape jobs (`infino-otel`, `nats`, `otelcol-nats`)
+  arrive as labels on the exported series. A Prometheus that does not honor
+  scraped labels (the default) renames them to `exported_job` /
+  `exported_instance`, so e.g. `infinobridge_up{exported_job="infino-otel"}`
+  tells you whether the collector can reach the daemon. With
+  `honor_labels: true` they stay `job` / `instance`.
+- The collector re-scrapes its upstreams every 15s, but your Prometheus's
+  scrape interval sets how many samples land in a rate window — keep rate
+  windows at 5m or larger (the dashboard does) or `rate()` returns empty for
+  windows holding fewer than two samples.
+
+### Grafana dashboard
+
+`grafana/otel-infino-bridge.json` is a dashboard template. Import it via
+**Dashboards → New dashboard → Import** (or **Home → Import**): Grafana will
+prompt you to **choose the Prometheus datasource** to bind at import time,
+then all panels resolve against it.
+
+The dashboard is organized top-down:
+
+1. **Status stats** — daemon/collector up (via the receiver's per-target
+   `up` series), rows/s appended, pending messages, NATS backlog,
+   consecutive append failures. This row alone answers "is it flowing, and
+   is it keeping up?"
+2. **Message flow** — records received by the collector, exported to NATS,
+   fetched by the daemon, appended to Infino, per signal, plus a
+   received-vs-appended overlay whose divergence is backlog growth or loss.
+3. **Message size** — batch byte/row distributions on the daemon and collector
+   side as heatmaps (one cell per size band per 5-minute window; the underlying
+   bucket edges are an order of magnitude wide, so a heatmap is shown instead
+   of interpolated percentile lines), plus byte throughput.
+4. **Latency** — the Infino append ACK latency distribution (the external
+   Infino Cloud round-trip: intermittent slow appends show up as cells in the
+   upper bands) and the collector's internal gRPC export duration
+   distribution, both as heatmaps; plus the end-to-end message-age
+   distribution heatmap (collector ingest → durable append), where a cluster
+   of cells just past the 600 s band is the expected signature of an append
+   timeout: the messages wait out `ACK_WAIT_S` (600 s) before JetStream
+   redelivers them.
+5. **Errors & retries** — Infino errors by type (503 / 413 / timeout /
+   conflict / other), daemon decode errors, collector receiver failures, and
+   the 503 retry rate.
+6. **NATS server** — message rates, connections, slow/stale consumers,
+   JetStream storage used vs the configured cap, and JetStream API errors.
+
+Only signals that are flowing appear (metrics/traces series are zero until
+those streams carry traffic).
+
+### Known gaps (future instrumentation)
+
+- **End-to-end internal latency** is measured for logs via
+  `infino_otel_message_age_seconds` (collector ingest stamp → durable
+  append). Metrics and traces cannot use it: their schemas carry no
+  observed-time field, so their age is only visible as
+  collector-hop + append-duration segments.
+- **Per-message size percentiles** are approximated by per-batch histograms.
+- The collector's NATS exporter exposes no retry counter, so internal retry
+  visibility stops at the daemon's Infino retries.
 
 ## Data model
 
@@ -534,6 +645,9 @@ buckets) are stored as JSON strings in dedicated columns.
 - **`collector`** — custom image built by `otel/Dockerfile.collector` with
   the Collector Builder (ocb): OTLP receivers, batch processor, and the NATS
   exporter compiled in; fully static binary on a distroless base.
+- **`nats-exporter`** — official `natsio/prometheus-nats-exporter` image;
+  polls NATS `/varz` and serves it as Prometheus metrics for the Grafana
+  dashboard's NATS row.
 - **Volumes:** `infino-otel` → `/data` (local Infino database); `nats-data`
   → `/data` in the NATS container (JetStream store). Both survive restarts
   and image rebuilds.

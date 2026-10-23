@@ -1,13 +1,15 @@
 #
 # E2E docker-compose for infino-otel.
 #
-# Three services:
-#   nats         NATS JetStream server (official image, major-pinned).
-#                Producers write here; the daemon consumes from here.
-#   infino-otel  the daemon: consumes the three OTel subjects and appends
-#                them to Infino.
-#   collector    a custom OTel Collector with the NATS exporter compiled in
-#                (OTLP receiver + NATS exporter + batch processor).
+# Four services:
+#   nats          NATS JetStream server (official image, major-pinned).
+#                 Producers write here; the daemon consumes from here.
+#   infino-otel   the daemon: consumes the three OTel subjects and appends
+#                 them to Infino.
+#   collector     a custom OTel Collector with the NATS exporter compiled in
+#                 (OTLP receiver + NATS exporter + batch processor).
+#   nats-exporter translates the NATS monitoring JSON (/varz) into a
+#                 Prometheus /metrics endpoint for the Grafana dashboard.
 #
 # Configuration:
 #   Copy `env-example` to `.env` and edit it for your site. Docker Compose
@@ -55,8 +57,6 @@ services:
     image: infino-otel:dev
     build:
       context: .
-    ports:
-      - "${PROMETHEUS_PORT:-8080}:${PROMETHEUS_PORT:-8080}"   # Prometheus /metrics
     environment:
       # Infino connection. Defaults point at the local /data volume (E2E).
       # For Infino Cloud, set these in .env (see env-example).
@@ -75,7 +75,7 @@ services:
       # standard 4222 internally.
       NATS_URL: nats://nats
       # Prometheus metrics port (inside the container).
-      PROMETHEUS_PORT: ${PROMETHEUS_PORT:-8080}
+      PROMETHEUS_PORT: 8080
       # Performance tuning
       FETCH_BATCH_SIZE: ${FETCH_BATCH_SIZE:-1024}
       FETCH_MAX_BYTES: ${FETCH_MAX_BYTES:-32MiB}
@@ -99,6 +99,23 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
+  # Prometheus exporter for the NATS server (official prometheus-nats-exporter
+  # image; scraped by the collector's aggregated metrics view for the Grafana
+  # dashboard's NATS row). Polls the NATS monitoring JSON endpoints and serves
+  # them as Prometheus gauges: metric names follow the /varz JSON paths,
+  # prefixed gnatsd_varz_ (e.g. gnatsd_varz_in_msgs, gnatsd_varz_connections,
+  # gnatsd_varz_jetstream_stats_storage) with a server_id label. Internal to
+  # the compose network (not published).
+  # The image publishes only point tags (no major-only tag), so this is pinned
+  # to the exact version; bump deliberately.
+  nats-exporter:
+    image: natsio/prometheus-nats-exporter:0.20.2
+    command: ["-varz", "http://nats:8222"]
+    depends_on:
+      nats:
+        condition: service_healthy
+    restart: unless-stopped
+
   # Custom collector with the NATS exporter compiled in. Built by compose from
   # otel/Dockerfile.collector (ocb); the image is cached after the first build.
   # It gates on the daemon's health too, because the daemon is what creates
@@ -108,13 +125,18 @@ services:
     build:
       context: ./otel
       dockerfile: Dockerfile.collector
-    command: ["--config", "/etc/otelcol/config.yaml"]
+    command:
+      - "--config"
+      - "/etc/otelcol/config.yaml"
+      - "--config"
+      - "/etc/otelcol/metrics.yaml"
     volumes:
       - ./otel/otel-collector-config.yaml:/etc/otelcol/config.yaml:ro
+      - ./otel/otel-collector-metrics.yaml:/etc/otelcol/metrics.yaml:ro
     ports:
       - "${OTEL_GRPC_PORT:-4317}:${OTEL_GRPC_PORT:-4317}"   # OTLP/gRPC
       - "${OTEL_HTTP_PORT:-4318}:${OTEL_HTTP_PORT:-4318}"   # OTLP/HTTP
-      - "${OTELCOL_METRICS_PORT:-8888}:8888"                # otelcol internal /metrics
+      - "${PROMETHEUS_PORT:-9464}:9464"                     # aggregated metrics view
     depends_on:
       nats:
         condition: service_healthy

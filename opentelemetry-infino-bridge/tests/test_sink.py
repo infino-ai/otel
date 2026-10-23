@@ -9,6 +9,7 @@ only occur on Infino Cloud.
 from __future__ import annotations
 
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -142,6 +143,71 @@ class TestAppend:
 
         assert db.query_sql("SELECT count(*) as c FROM test_logs").column("c")[0].as_py() == 1
         assert db.query_sql("SELECT count(*) as c FROM test_traces").column("c")[0].as_py() == 1
+
+
+# ---------------------------------------------------------------------------
+# Batch splitting
+# ---------------------------------------------------------------------------
+
+
+class TestMessageAge:
+    """The end-to-end age hook: durable-append time − observed_timestamp.
+
+    Logs only — the metrics/traces schemas carry no observed-time field.
+    """
+
+    def _sink_with_hook(self, signal: str = "logs") -> tuple[Any, list[float]]:
+        ages: list[float] = []
+        db = _make_db()
+        sink = _make_sink(db, signal=signal, message_age_hook=ages.append)
+        return sink, ages
+
+    def test_hook_called_with_expected_age(self):
+        now_ns = time.time_ns()
+        past = now_ns - 30_000_000_000  # 30s ago
+        sink, ages = self._sink_with_hook()
+        rows = [_log_row(0), _log_row(1)]
+        rows[0]["observed_timestamp"] = past - 1_000_000_000  # 31s ago: oldest
+        rows[1]["observed_timestamp"] = past
+        sink.append(_table(rows))
+        assert len(ages) == 1
+        # The oldest row drives the value; tolerate execution jitter.
+        assert 29.0 <= ages[0] <= 35.0
+
+    def test_hook_skipped_when_column_all_null(self):
+        # _log_row leaves observed_timestamp unset.
+        sink, ages = self._sink_with_hook()
+        sink.append(_table([_log_row(i) for i in range(3)]))
+        assert ages == []
+
+    def test_hook_skipped_when_no_observed_time_column(self):
+        # The metrics/traces schemas carry no observed-time field.
+        sink, ages = self._sink_with_hook(signal="metrics")
+        batch = pa.Table.from_pydict(
+            {"x": [1, 2]},
+            schema=pa.schema([("x", pa.int64())]),
+        )
+        sink._note_message_age(batch)
+        assert ages == []
+
+    def test_negative_age_clamped_to_zero(self):
+        # A collector host with a clock ahead of ours yields a negative age;
+        # clamp rather than emit nonsense percentiles.
+        now_ns = time.time_ns()
+        sink, ages = self._sink_with_hook()
+        rows = [_log_row(0)]
+        rows[0]["observed_timestamp"] = now_ns + 3_600_000_000_000  # 1h ahead
+        sink.append(_table(rows))
+        assert ages == [0.0]
+
+    def test_no_hook_is_fine(self):
+        db = _make_db()
+        sink = _make_sink(db)  # no hook wired
+        sink.append(_table([_log_row(0)]))
+        assert (
+            db.query_sql("SELECT count(*) as c FROM test_logs").column("c")[0].as_py()
+            == 1
+        )
 
 
 # ---------------------------------------------------------------------------
