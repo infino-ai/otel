@@ -74,9 +74,10 @@ ENV TRACES_TABLE=otel_traces
 # NOT declared here: config parsing treats an empty value as unset, so the
 # daemon fails fast at startup with a clear "INFINO_URL is required" error
 # instead of a confusing later failure. Pass them via `docker run -e` /
-# compose; never bake secrets into the image. INFINO_TIMEOUT is omitted for a
-# different reason: it is optional and config.py already defaults it (30 s),
-# so declaring it here would be a second copy to keep in sync.
+# compose; never bake secrets into the image. INFINO_TIMEOUT and
+# INFINO_WEDGE_TIMEOUT are omitted for a different reason: they are optional
+# and config.py already defaults them (30 s / 300 s), so declaring them here
+# would be a second copy to keep in sync.
 
 # Infino durable storage (local-path backend: INFINO_URL=/data/infino).
 VOLUME ["/data"]

@@ -38,6 +38,12 @@ INFINO_DATABASE=
 # NATS redelivers it. Bounds a hung connection (the Infino SDK has no request
 # timeout of its own). 0 disables the watchdog.
 # INFINO_TIMEOUT=30
+# Wedged-append escalation, in seconds (default 300). After a watchdog timeout
+# the signal pauses (nothing new is fetched or appended; NATS holds the
+# backlog) until the abandoned append returns. If it has not returned within
+# this time the connection is treated as hung: the daemon exits non-zero and
+# the container restarts. 0 = keep waiting, never exit.
+# INFINO_WEDGE_TIMEOUT=300
 
 # --- Tables (created if missing) ------------------------------------------
 LOGS_TABLE=otel_logs

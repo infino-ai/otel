@@ -79,6 +79,14 @@ class Config:
     # that signal's append executor forever with nothing logged. ``None``
     # (``INFINO_TIMEOUT`` <= 0) disables the watchdog.
     infino_timeout: float | None
+    # After a watchdog timeout the abandoned append thread is still running;
+    # the signal holds (fetches nothing, queues nothing) until it returns. If
+    # it has not returned within this many seconds the connection is deemed
+    # hung and the daemon exits non-zero (container restart → fresh
+    # connection → redelivery). Must exceed the sink's own 503 retry budget
+    # (~90 s of backoff). ``None`` (``INFINO_WEDGE_TIMEOUT`` <= 0) holds
+    # forever instead.
+    infino_wedge_timeout: float | None
 
     # Tables (one per signal)
     logs_table: str
@@ -166,12 +174,15 @@ def load_config() -> Config:
 
     # Append watchdog: <= 0 disables it (see Config.infino_timeout).
     timeout_s = _env_float("INFINO_TIMEOUT", 30.0)
+    # Wedged-append escalation: <= 0 disables it (see Config.infino_wedge_timeout).
+    wedge_s = _env_float("INFINO_WEDGE_TIMEOUT", 300.0)
 
     return Config(
         infino_url=infino_url,
         infino_key=_env_str("INFINO_KEY"),
         infino_database=_env_str("INFINO_DATABASE"),
         infino_timeout=timeout_s if timeout_s > 0 else None,
+        infino_wedge_timeout=wedge_s if wedge_s > 0 else None,
         logs_table=_env_str("LOGS_TABLE", "otel_logs"),
         metrics_table=_env_str("METRICS_TABLE", "otel_metrics"),
         traces_table=_env_str("TRACES_TABLE", "otel_traces"),

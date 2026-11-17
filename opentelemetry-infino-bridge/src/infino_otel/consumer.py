@@ -54,18 +54,30 @@ stays small and the backlog drains in step with the append rate.
 **Append watchdog (``INFINO_TIMEOUT``).** The Infino SDK exposes no request
 timeout, so an append whose connection goes silent never raises: it would
 block that signal's single-thread append executor forever, with nothing
-logged, and the xmit chain would stall silently. Every append is therefore
-wrapped in ``asyncio.wait_for(..., timeout=append_timeout_s)`` at the one
-choke point all appends pass through (:meth:`SignalConsumer._on_batch`). A
-timeout is handled exactly like an append failure: warn (one line, no
-traceback), do **not** ack, and let JetStream redeliver after ``ack_wait``.
-The abandoned append is not cancelled — a running thread cannot be killed — so
-it keeps going and the executor stays serial: the next batch queues behind it
-and one-writer-per-table still holds. If the server did commit the batch but
-the response was lost, redelivery writes duplicate rows; that is the accepted
-at-least-once tradeoff, never a reason to ack sooner. The bound covers the
-whole wait — including time queued behind a slow append — so a wedged signal
-stops acking rather than acking rows it never saw confirmed.
+logged, and the xmit chain would stall silently. Every append's *wait* is
+therefore capped at ``append_timeout_s`` at the one choke point all appends
+pass through (:meth:`SignalConsumer._append_with_watchdog`). A timeout is
+handled exactly like an append failure: warn (one line, no traceback), do
+**not** ack, and let JetStream redeliver after ``ack_wait``. If the server did
+commit the batch but the response was lost, redelivery writes duplicate rows;
+that is the accepted at-least-once tradeoff, never a reason to ack sooner.
+
+**Abandoned appends hold the chain (``INFINO_WEDGE_TIMEOUT``).** The timed-out
+append is not cancelled — a running thread cannot be killed — so it keeps the
+executor busy. Nothing may be queued behind it: the executor's work queue is
+unbounded and each parked job pins its Arrow table, so a hung connection used
+to leak one batch per watchdog period while the chain kept "advancing"
+(2026-11-17: 22.5M rows / 66 GB RSS after ~24 h). Instead the timed-out batch
+is dropped from memory (its messages stay un-acked on the stream) and its xmit
+task keeps the in-flight slot until the abandoned append actually returns, so
+the feed and fetch gates hold the consumer and client WIP stays at the
+constant below — JetStream remains the only queue. If the abandoned append
+has not returned within ``append_wedge_timeout_s``, the signal is wedged: the
+consumer goes fatal (``on_fatal`` → daemon exits non-zero → container restart
+with a fresh connection → redelivery). As a backstop, the in-process backend
+refuses to submit an append while the previous one is still running
+(:class:`~infino_otel.backend.AppendBusyError`), so the parked-job leak is
+structurally impossible.
 
 **Processing model (overlap, with a 1-deep WIP bound).**
 Decode+transform and the Infino append run on the consumer's
@@ -187,6 +199,7 @@ class SignalConsumer:
         batch_max_bytes: int = 32 * 1024 * 1024,
         ack_chunk_rows: int = 50,
         append_timeout_s: float | None = None,
+        append_wedge_timeout_s: float | None = None,
         transcode_chunk_size: int = 32,
         batch_idle_timeout_s: float = 1.0,
         poll_interval_s: float = 0.1,
@@ -237,6 +250,15 @@ class SignalConsumer:
         # watchdog"). None disables it. Enforced in _on_batch, the only path
         # to an append, so it covers every backend implementation.
         self._append_timeout_s = append_timeout_s
+        # How long a timed-out (abandoned) append may keep running before the
+        # signal is declared wedged and the consumer goes fatal (see the
+        # module docstring, "Abandoned appends hold the chain"). None = hold
+        # until it returns or the consumer stops, never fatal.
+        self._append_wedge_timeout_s = append_wedge_timeout_s
+        # The backend append the watchdog gave up waiting for; its thread is
+        # still running. Set by _append_with_watchdog, cleared once it
+        # returns. While set, no further append is submitted.
+        self._abandoned_append: asyncio.Task | None = None
         # Messages grouped per backend.transcode_batch call: keeps the
         # event loop's dispatch cost O(groups) instead of O(messages) —
         # per-message dispatch was the serial intake limit (2026-09
@@ -982,7 +1004,7 @@ class SignalConsumer:
 
     def _start_xmit(self, batch: Batch) -> None:
         """Start ``batch``'s append+ack task as the chain's in-flight batch."""
-        task = asyncio.get_running_loop().create_task(self._on_batch(batch))
+        task = asyncio.get_running_loop().create_task(self._xmit_batch(batch))
         self._xmit_inflight = task
         task.add_done_callback(self._on_xmit_done)
 
@@ -1069,6 +1091,73 @@ class SignalConsumer:
                     exc_info=True,
                 )
 
+    async def _xmit_batch(self, batch: Batch) -> None:
+        """The xmit task body: append+ack the batch, then, if an append was
+        abandoned by the watchdog, keep holding the chain slot until it
+        returns (see module docstring, "Abandoned appends hold the chain").
+
+        The batch reference is dropped before holding, so the only rows kept
+        alive meanwhile are the ones the abandoned append thread itself has.
+        """
+        await self._on_batch(batch)
+        del batch
+        if self._abandoned_append is not None:
+            await self._hold_for_abandoned_append()
+
+    async def _hold_for_abandoned_append(self) -> None:
+        """Wait for the abandoned append to return; go fatal if it never does.
+
+        Returns early on stop() (shutdown must not hang on a blocked thread;
+        main reports a still-blocked thread via the backend's
+        ``wedged_appends``).
+        """
+        task = self._abandoned_append
+        assert task is not None
+        started = time.monotonic()
+        deadline = self._append_wedge_timeout_s
+        stop_wait = asyncio.ensure_future(self._stopped.wait())
+        try:
+            while not task.done() and not self._stopped.is_set():
+                remaining = None
+                if deadline is not None and self._fatal is None:
+                    remaining = max(deadline - (time.monotonic() - started), 0.0)
+                await asyncio.wait(
+                    {task, stop_wait},
+                    timeout=remaining,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if task.done() or self._stopped.is_set():
+                    break
+                if remaining is not None and self._fatal is None:
+                    # Wedge deadline expired: the connection is hung, not
+                    # slow. Restarting the daemon is the only way to get a
+                    # fresh connection; keep holding the slot meanwhile.
+                    self._fatal = (
+                        f"{self.signal} append wedged: abandoned append still "
+                        f"running after {deadline:g}s"
+                    )
+                    logger.error(
+                        "consumer[%s] %s; un-acked messages stay on the stream "
+                        "(state: %s)", self.signal, self._fatal,
+                        self._state_dump(),
+                    )
+                    if self._on_fatal is not None:
+                        self._on_fatal(self._fatal)
+        finally:
+            stop_wait.cancel()
+        if task.done():
+            self._abandoned_append = None
+            if task.cancelled():
+                outcome = "cancelled"
+            elif task.exception() is not None:
+                outcome = f"failed: {task.exception()}"
+            else:
+                outcome = "succeeded (its rows stay un-acked; redelivery may duplicate them)"
+            logger.warning(
+                "consumer[%s] abandoned append returned after a further %.0fs, %s; resuming",
+                self.signal, time.monotonic() - started, outcome,
+            )
+
     async def _on_batch(self, batch: Batch) -> None:
         """Append the batch's rows and ack in paced sub-batches.
 
@@ -1102,6 +1191,17 @@ class SignalConsumer:
             sub_batches.append((cur_batches, cur_msgs))
 
         for chunk_batches, chunk_msgs in sub_batches:
+            abandoned = self._abandoned_append
+            if abandoned is not None and not abandoned.done():
+                # Only reachable on the stop path (normally the in-flight
+                # xmit task holds the chain until the abandoned append
+                # returns): never queue behind a blocked append thread.
+                n_msgs = sum(len(m) for _, m in sub_batches)
+                logger.warning(
+                    "consumer[%s] previous append still blocked; leaving %d "
+                    "msgs un-acked for redelivery", self.signal, n_msgs,
+                )
+                return
             # Assemble the sub-batch's rows into one Table (one append unit).
             table = pa.Table.from_batches(chunk_batches)
             try:
@@ -1141,18 +1241,32 @@ class SignalConsumer:
 
         The Infino SDK exposes no request timeout, so a connection that goes
         silent never raises: the append executor thread would block forever
-        and nothing would be logged. ``wait_for`` bounds the *wait* only — on
-        expiry it cancels our awaitable, but the append thread keeps running
-        (a thread cannot be killed), so the append executor stays serial and
-        the next batch queues behind it (one writer per table is preserved).
-        Raises ``asyncio.TimeoutError`` on expiry; ``_on_batch`` turns that
+        and nothing would be logged. The watchdog bounds the *wait* only: the
+        append thread keeps running (a thread cannot be killed). On expiry
+        the still-running append is recorded in ``_abandoned_append`` — the
+        xmit task then holds the chain until it returns, so nothing queues
+        behind it (see module docstring, "Abandoned appends hold the chain")
+        — and ``asyncio.TimeoutError`` is raised; ``_on_batch`` turns that
         into a warning + no ack. Disabled when ``append_timeout_s`` is None.
         """
-        append = self._backend.append(self.signal, table)
+        append = asyncio.ensure_future(self._backend.append(self.signal, table))
         if self._append_timeout_s is None:
             await append
-        else:
-            await asyncio.wait_for(append, timeout=self._append_timeout_s)
+            return
+        try:
+            done, _ = await asyncio.wait({append}, timeout=self._append_timeout_s)
+        except asyncio.CancelledError:
+            append.cancel()
+            raise
+        if not done:
+            # Retrieve the eventual outcome so a late failure is never
+            # reported as "Task exception was never retrieved".
+            append.add_done_callback(
+                lambda t: t.cancelled() or t.exception()
+            )
+            self._abandoned_append = append
+            raise asyncio.TimeoutError
+        append.result()
 
     async def _ack_messages(self, messages: list) -> None:
         """Ack a group of messages (already durably appended), per-message.
@@ -1251,8 +1365,11 @@ class SignalConsumer:
             appended = self._backend.sink_stats(self.signal).rows_appended
         except Exception:
             appended = -1
+        ab = self._abandoned_append
+        ab_s = "none" if ab is None else f"done={ab.done()}"
         return (
             f"xmit_inflight[{inf_s}] xmit_queued_rows={queued_rows} "
+            f"abandoned_append[{ab_s}] "
             f"pending_msgs={self._pending_messages} unacked_msgs={len(self._unacked)} "
             f"batcher_pending_rows={self._batcher.pending_rows} "
             f"consume_done={task.done() if task is not None else 'n/a'} "
