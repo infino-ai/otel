@@ -172,7 +172,8 @@ python3 tools/infino-otel-stat -n 1
 # gen_otel_stream.sh — install telemetrygen once (requires Go):
 go install github.com/open-telemetry/opentelemetry-collector-contrib/cmd/telemetrygen@latest
 
-# verify_infino.py — the infino SDK in a venv (the Development venv below already has it):
+# verify_infino.py — the infino SDK in a venv (the Development venv below already has it;
+# see "Which Python" there before picking an interpreter):
 python3 -m venv .venv
 .venv/bin/pip install infino
 ```
@@ -681,6 +682,23 @@ tools/run_tests.sh full
 # opentelemetry-proto):
 .venv/bin/python tools/generate_schemas.py
 ```
+
+**Which Python.** Any CPython ≥ 3.10 works (the image runs 3.14). The
+system Python is the simplest choice — on Debian/Ubuntu install the
+`python3-venv` package first, and if `python3` on your `PATH` is not the one
+you want, name it explicitly (e.g. `/usr/bin/python3 -m venv .venv`). Two
+pitfalls if you use **Homebrew on Linux**:
+
+- Install Homebrew's `gcc` too (`brew install gcc`). Homebrew's Python uses
+  Homebrew's own glibc loader, which looks for `libgcc_s.so.1` only under
+  Homebrew's `gcc`; without it, `import infino` (a native extension) fails
+  with `ImportError: libgcc_s.so.1: cannot open shared object file`.
+  Pointing `LD_LIBRARY_PATH` at the system copy does not work — mixing system
+  libraries with Homebrew's glibc crashes.
+- A venv links to the interpreter it was created from, so a `brew upgrade`
+  that removes that Python version breaks it (`run_tests.sh` reports the
+  venv as broken). Recreate it: `python3 -m venv --clear .venv` and re-run
+  the `pip install`.
 
 The exit code of `run_tests.sh` is pytest's, so it chains: e.g.
 `tools/run_tests.sh full && docker compose up -d --build`.

@@ -19,6 +19,10 @@ Source: [`infino-ai/solutions` → `opentelemetry-infino-bridge/`](https://githu
 
 - Venv: `.venv` (project venv; the host may run a newer CPython than the
   image — the image is `python:3.14-slim`). Install: `pip install -e ".[dev]"`.
+  Prefer the system Python; with Homebrew on Linux, `brew install gcc` is
+  required (`import infino` fails on `libgcc_s.so.1` otherwise) and a brew
+  upgrade can leave the venv's interpreter link dangling — recreate with
+  `python3 -m venv --clear .venv`. See README, "Which Python".
 - Tests: `tools/run_tests.sh fast` (NATS-gated tests auto-skip) or
   `tools/run_tests.sh full` (zero skips; the script starts and removes a
   throwaway NATS when `nats-server` is not on PATH and `NATS_SERVER_URL` is
