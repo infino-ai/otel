@@ -19,6 +19,10 @@ Source: [`infino-ai/solutions` → `opentelemetry-infino-bridge/`](https://githu
 
 - Venv: `.venv` (project venv; the host may run a newer CPython than the
   image — the image is `python:3.14-slim`). Install: `pip install -e ".[dev]"`.
+  Prefer the system Python; with Homebrew on Linux, `brew install gcc` is
+  required (`import infino` fails on `libgcc_s.so.1` otherwise) and a brew
+  upgrade can leave the venv's interpreter link dangling — recreate with
+  `python3 -m venv --clear .venv`. See README, "Which Python".
 - Tests: `tools/run_tests.sh fast` (NATS-gated tests auto-skip) or
   `tools/run_tests.sh full` (zero skips; the script starts and removes a
   throwaway NATS when `nats-server` is not on PATH and `NATS_SERVER_URL` is
@@ -97,13 +101,20 @@ Source: [`infino-ai/solutions` → `opentelemetry-infino-bridge/`](https://githu
    retry with backoff. **413s are permanent** for that batch → split it.
    412/ConflictError is not expected with one writer per table.
 10. **The append watchdog is not a license to ack.** An append slower than
-    `INFINO_TIMEOUT` (30 s, enforced by `asyncio.wait_for` in
-    `consumer._append_with_watchdog`) is a *failure*: warn (one line, no
-    traceback) and leave the messages un-acked. The append thread is never
-    cancelled, so the executor stays serial (invariant 3) and the next batch
-    queues behind it — which also counts against the timeout. Enforce the
-    timeout only at the consumer's single append choke point; the sink is sync
-    and has no timeout of its own.
+    `INFINO_TIMEOUT` (30 s, enforced in `consumer._append_with_watchdog`) is
+    a *failure*: warn (one line, no traceback) and leave the messages
+    un-acked. Enforce the timeout only at the consumer's single append choke
+    point; the sink is sync and has no timeout of its own (nor does the
+    Infino SDK).
+11. **Never queue behind an abandoned append.** The timed-out append's thread
+    keeps running (it cannot be cancelled). Its xmit task holds the chain's
+    in-flight slot until that thread returns, so the signal pauses and
+    JetStream holds the backlog; past `INFINO_WEDGE_TIMEOUT` (300 s) the
+    consumer goes fatal and the daemon exits non-zero (hard exit if the
+    thread is still blocked). `InProcessBackend.append` raises
+    `AppendBusyError` rather than submit behind a running job. The
+    executor's work queue is unbounded and pins each parked table — letting
+    the chain advance on timeout leaked 66 GB in ~24 h (2026-11-17).
 
 ## Verification (ground truth)
 

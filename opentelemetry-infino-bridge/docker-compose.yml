@@ -67,6 +67,11 @@ services:
       # failed — no ack, so JetStream redelivers it. Bounds a hung connection
       # (the Infino SDK has no request timeout of its own). 0 disables it.
       INFINO_TIMEOUT: ${INFINO_TIMEOUT:-30}
+      # Wedged-append escalation: after a watchdog timeout the signal holds
+      # (no new fetches/appends) until the abandoned append returns; if it
+      # has not returned within this many seconds the daemon exits non-zero
+      # and the container restarts. 0 = hold forever, never exit.
+      INFINO_WEDGE_TIMEOUT: ${INFINO_WEDGE_TIMEOUT:-300}
       # Tables (create if missing).
       LOGS_TABLE: ${LOGS_TABLE:-otel_logs}
       METRICS_TABLE: ${METRICS_TABLE:-otel_metrics}

@@ -26,6 +26,7 @@ cores) and appends in-process. The daemon builds one in ``main()`` before
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import functools
 import logging
 import multiprocessing
@@ -60,6 +61,18 @@ class TranscodeTimeout(RuntimeError):
 
 class AppendError(RuntimeError):
     """A remote append failed. The caller leaves the messages un-acked."""
+
+
+class AppendBusyError(AppendError):
+    """The signal's previous append is still running (abandoned by the
+    consumer's watchdog, its thread still blocked in the SDK).
+
+    Raised instead of queueing behind it: the executor's work queue is
+    unbounded, and every job parked there pins its Arrow table — a hung
+    connection would otherwise leak one table per watchdog period
+    (2026-11-17: 66 GB RSS after ~24 h). The caller leaves the messages
+    un-acked, as for any failed append.
+    """
 
 
 class WorkerDiedError(RuntimeError):
@@ -123,6 +136,17 @@ class Backend(ABC):
         await asyncio.Event().wait()
         return ""  # unreachable
 
+    @property
+    def wedged_appends(self) -> list[str]:
+        """Signals whose append thread was still running at :meth:`close`.
+
+        Such a thread is blocked in the SDK and can never be joined, so the
+        process cannot exit normally (the interpreter joins executor threads
+        at exit); ``main`` hard-exits instead. Empty for backends without
+        append threads.
+        """
+        return []
+
     @abstractmethod
     async def close(self) -> None:
         """Release backend resources. Idempotent."""
@@ -135,6 +159,10 @@ class InProcessBackend(Backend):
     constraint (serial by construction) while keeping the event loop free to
     own the NATS pull, acks, and reconnection.
     """
+
+    # close(): how long to wait for a still-running append thread before
+    # giving up on it (it is then reported via wedged_appends).
+    _CLOSE_APPEND_WAIT_S = 10.0
 
     def __init__(
         self,
@@ -149,6 +177,15 @@ class InProcessBackend(Backend):
             )
             for sig in sinks
         }
+        # The signal's most recent append job. At most one job per executor
+        # ever exists: append() refuses to submit while it is still running
+        # (see AppendBusyError), so the executor's own (unbounded) work queue
+        # never holds a parked job.
+        self._append_jobs: dict[str, concurrent.futures.Future | None] = {
+            sig: None for sig in sinks
+        }
+        self._wedged: list[str] = []
+        self._closed = False
 
     async def transcode(self, signal: str, data: bytes) -> pa.RecordBatch:
         def work() -> pa.RecordBatch:
@@ -180,10 +217,19 @@ class InProcessBackend(Backend):
         return await asyncio.to_thread(work)
 
     async def append(self, signal: str, table: pa.Table) -> None:
-        loop = asyncio.get_running_loop()
-        await loop.run_in_executor(
-            self._append_executors[signal], self._sinks[signal].append, table
+        prev = self._append_jobs[signal]
+        if prev is not None and not prev.done():
+            raise AppendBusyError(
+                f"previous {signal} append is still running; not queueing "
+                f"behind it"
+            )
+        job = self._append_executors[signal].submit(
+            self._sinks[signal].append, table
         )
+        self._append_jobs[signal] = job
+        # Cancelling this await (e.g. a watchdog) cannot stop the thread; the
+        # job stays tracked in _append_jobs until it really finishes.
+        await asyncio.wrap_future(job)
 
     def sink_stats(self, signal: str) -> Any:
         return self._sinks[signal].stats
@@ -192,9 +238,39 @@ class InProcessBackend(Backend):
     def fatal(self) -> str | None:
         return None
 
+    @property
+    def wedged_appends(self) -> list[str]:
+        return list(self._wedged)
+
     async def close(self) -> None:
-        for ex in self._append_executors.values():
-            ex.shutdown(wait=True)
+        if self._closed:
+            return
+        self._closed = True
+        # Normally every append has finished (the consumers drained). An
+        # append thread still running is blocked in the SDK: give it a short
+        # grace period, then abandon it rather than hang shutdown on a join
+        # that can never complete.
+        running = {
+            sig: job for sig, job in self._append_jobs.items()
+            if job is not None and not job.done()
+        }
+        if running:
+            await asyncio.wait(
+                [asyncio.wrap_future(j) for j in running.values()],
+                timeout=self._CLOSE_APPEND_WAIT_S,
+            )
+        for sig, ex in self._append_executors.items():
+            job = running.get(sig)
+            if job is not None and not job.done():
+                self._wedged.append(sig)
+                logger.error(
+                    "append thread for %r still blocked after %.0fs at close; "
+                    "abandoning it (its rows stay un-acked)",
+                    sig, self._CLOSE_APPEND_WAIT_S,
+                )
+                ex.shutdown(wait=False, cancel_futures=True)
+            else:
+                ex.shutdown(wait=True)
 
 
 def _transcode_worker(
@@ -355,6 +431,10 @@ class ForkBackend(Backend):
 
     async def append(self, signal: str, table: pa.Table) -> None:
         await self._append_backend.append(signal, table)
+
+    @property
+    def wedged_appends(self) -> list[str]:
+        return self._append_backend.wedged_appends
 
     def sink_stats(self, signal: str) -> Any:
         return self._append_backend.sink_stats(signal)

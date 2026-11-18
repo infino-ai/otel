@@ -14,6 +14,7 @@ from infino_otel.config import load_config  # noqa: E402
 # All env vars config.py reads; tests clear these and set what they need.
 _ALL_VARS = (
     "INFINO_URL", "INFINO_KEY", "INFINO_DATABASE", "INFINO_TIMEOUT",
+    "INFINO_WEDGE_TIMEOUT",
     "LOGS_TABLE", "METRICS_TABLE", "TRACES_TABLE",
     "NATS_URL", "FETCH_BATCH_SIZE",
     "BATCH_MAX_ROWS", "BATCH_MAX_BYTES", "BATCH_IDLE_TIMEOUT_S", "ACK_CHUNK_ROWS",
@@ -142,6 +143,20 @@ def test_infino_timeout_empty_uses_default(monkeypatch):
     monkeypatch.setenv("INFINO_TIMEOUT", "")
     cfg = load_config()
     assert cfg.infino_timeout == 30.0
+
+
+def test_infino_wedge_timeout_default_and_parsing(monkeypatch):
+    monkeypatch.setenv("INFINO_URL", "https://host/db")
+    assert load_config().infino_wedge_timeout == 300.0
+    monkeypatch.setenv("INFINO_WEDGE_TIMEOUT", "120")
+    assert load_config().infino_wedge_timeout == 120.0
+
+
+@pytest.mark.parametrize("raw", ["0", "-1"])
+def test_infino_wedge_timeout_zero_disables(monkeypatch, raw):
+    monkeypatch.setenv("INFINO_URL", "https://host/db")
+    monkeypatch.setenv("INFINO_WEDGE_TIMEOUT", raw)
+    assert load_config().infino_wedge_timeout is None
 
 
 def test_empty_string_treated_as_unset(monkeypatch):

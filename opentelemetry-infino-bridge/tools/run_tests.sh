@@ -66,6 +66,26 @@ case $MODE in
         ;;
 esac
 
+if [ -L "$PY" ] && [ ! -e "$PY" ]; then
+    # The venv exists but the interpreter it was created from is gone
+    # (typically a Homebrew upgrade removed that Python version).
+    # Follow the symlink chain by hand (portable: no GNU readlink -m).
+    target=$PY
+    while [ -L "$target" ]; do
+        link=$(readlink "$target")
+        case $link in
+            /*) target=$link ;;
+            *) target=$(dirname "$target")/$link ;;
+        esac
+    done
+    echo "run_tests.sh: project venv at $ROOT/.venv is broken: its interpreter" >&2
+    echo "  $target no longer exists." >&2
+    echo "Recreate it (see README, Development, \"Which Python\"):" >&2
+    echo "  cd $ROOT" >&2
+    echo "  python3 -m venv --clear .venv" >&2
+    echo '  .venv/bin/pip install -e ".[dev]"' >&2
+    exit 1
+fi
 if [ ! -x "$PY" ]; then
     echo "run_tests.sh: project venv not found at $ROOT/.venv" >&2
     echo "Create it once (see README, Development):" >&2

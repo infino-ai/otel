@@ -295,7 +295,8 @@ loop or spins on a hung connection. The layers:
 | Sink append | `503` (transient) | Exponential backoff `0.5s → 30s`, ≤ 8 retries (9 attempts, ~91 s), then raise → not acked | ~91 s per batch, then JetStream redelivery |
 | Sink append | `413` (over cap) | Split the batch in half and append the halves | — (finite: a single row is the floor) |
 | Sink append | `412` / `400` (permanent) | Raise → not acked | JetStream redelivery cadence |
-| Append watchdog | Append slower than `INFINO_TIMEOUT` (30 s) | Warn (one line, no traceback) → not acked; the append thread is *not* cancelled, so the next batch queues behind it | 30 s per batch, then JetStream redelivery |
+| Append watchdog | Append slower than `INFINO_TIMEOUT` (30 s) | Warn (one line, no traceback) → not acked; the append thread is *not* cancelled, so the signal **holds** (no new fetch/append) until it returns | 30 s per batch, then JetStream redelivery |
+| Wedged append | Abandoned append still running after `INFINO_WEDGE_TIMEOUT` (300 s) | Consumer fatal → daemon exits non-zero (hard exit if the thread is still blocked) → container restart | 300 s, then restart + redelivery |
 | NATS connection | Lost | Exponential backoff `1s → 30s`, rebind the consumer, respawn the loop | 30 s cap |
 | JetStream | Un-acked message | Redeliver after `ack_wait` (600 s) | **600 s** |
 | Backpressure | Over-delivery | Pull consumer's `max_ack_pending` (501024) | The server will not over-deliver |
@@ -321,11 +322,25 @@ expiry it logs one warning line (no traceback — a hung endpoint re-hits this
 every timeout) and treats the append as failed, so the batch stays un-acked
 and shows up as `infino_otel_infino_errors_total{type="timeout"}`. The append
 itself is not cancelled (a running thread cannot be killed), so it keeps the
-executor busy and the next batch queues behind it — one writer per table still
-holds — and the bound covers that queue time too, which means a wedged signal
-stops acking rather than acking rows it never saw confirmed. `0` disables the
-watchdog. If the server did commit the batch and only the response was lost,
-redelivery duplicates those rows: the accepted at-least-once tradeoff.
+executor busy. `0` disables the watchdog. If the server did commit the batch
+and only the response was lost, redelivery duplicates those rows: the accepted
+at-least-once tradeoff.
+
+**Abandoned appends hold the signal (`INFINO_WEDGE_TIMEOUT`, default 300 s).**
+Nothing is ever queued behind an abandoned append. The timed-out batch is
+dropped from memory (its messages stay un-acked on the stream) and its xmit
+task keeps the chain's in-flight slot until the append thread returns, so the
+feed and fetch gates pause the signal and client memory stays at the
+WIP constant; JetStream holds the backlog. Once the thread returns, the signal
+resumes. If it has not returned within `INFINO_WEDGE_TIMEOUT` the connection is
+treated as hung: the consumer goes fatal and the daemon exits non-zero (a hard
+exit when the thread is still blocked, since the interpreter would otherwise
+hang joining it), and the restart gets a fresh connection. As a backstop the
+in-process backend refuses to submit an append while the signal's previous one
+is still running (`AppendBusyError`). History: before 2026-11-17 the chain
+advanced on timeout and each next batch was parked in the append executor's
+unbounded work queue behind the hung thread — one leaked batch per 30 s, which
+reached 66 GB RSS after ~24 h against a hung Infino endpoint.
 
 **Sustained-failure observability.** The sink tracks
 `consecutive_append_failures` per signal (exposed as the
@@ -596,6 +611,7 @@ annotated list:
 | `INFINO_KEY` | — | Infino API key (required for Cloud). |
 | `INFINO_DATABASE` | — | Database name, appended to `INFINO_URL` if the URL has no path. Created at startup if missing. |
 | `INFINO_TIMEOUT` | `30` | **Append watchdog**, seconds: an Infino append slower than this is treated as failed (warn, do not ack → redelivery). Bounds a hung connection; the Infino SDK exposes no request timeout. `0` disables it. See "Retry and backoff". |
+| `INFINO_WEDGE_TIMEOUT` | `300` | **Wedged-append escalation**, seconds: after a watchdog timeout the signal holds until the abandoned append returns; past this, the daemon exits non-zero so the container restarts with a fresh connection. Must exceed the sink's ~91 s 503-retry budget. `0` = hold forever. See "Retry and backoff". |
 | `LOGS_TABLE` | `otel_logs` | Table for OTel logs (created if missing). |
 | `METRICS_TABLE` | `otel_metrics` | Table for OTel metrics (created if missing). |
 | `TRACES_TABLE` | `otel_traces` | Table for OTel traces (created if missing). |

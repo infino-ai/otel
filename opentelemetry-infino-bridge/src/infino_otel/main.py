@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import signal as signal_mod
 import sys
 from collections.abc import Awaitable, Callable
@@ -296,8 +297,11 @@ async def run(
     # messages — the same contract as a fatal backend (see below). Without
     # this, a crashed poll loop would freeze one signal's ingestion silently.
     # (stop_event itself was created above, before the NATS client.)
+    consumer_fatal: list[str] = []
+
     def _on_consumer_fatal(reason: str) -> None:
         logger.error("consumer fatal: %s; shutting down", reason)
+        consumer_fatal.append(reason)
         stop_event.set()
 
     # --- Consumers ------------------------------------------------------
@@ -314,6 +318,7 @@ async def run(
             batch_max_bytes=cfg.batch_max_bytes,
             ack_chunk_rows=cfg.ack_chunk_rows,
             append_timeout_s=cfg.infino_timeout,
+            append_wedge_timeout_s=cfg.infino_wedge_timeout,
             batch_idle_timeout_s=cfg.batch_idle_timeout_s,
             poll_interval_s=cfg.poll_interval_s,
             backlog_refresh_s=cfg.backlog_refresh_s,
@@ -394,6 +399,10 @@ async def run(
             # Un-acked messages remain in the stream; exit non-zero so the
             # container restarts and JetStream redelivers them.
             raise RuntimeError(f"transcode backend fatal: {fatal}")
+    if consumer_fatal:
+        # Same contract as a fatal backend: exit non-zero so the container
+        # restarts and JetStream redelivers the un-acked messages.
+        raise RuntimeError(f"consumer fatal: {consumer_fatal[0]}")
     logger.info("daemon stopped")
     if cancelled:
         raise asyncio.CancelledError()
@@ -443,14 +452,28 @@ def main() -> int:
     else:
         backend = InProcessBackend(sinks, max_decode_bytes=cfg.max_decode_bytes)
         logger.info("write backend: in-process (TRANSCODE_WORKERS=0)")
+    rc = 0
     try:
         asyncio.run(run(cfg, sinks, backend))
     except KeyboardInterrupt:
         pass
     except RuntimeError as e:
         logger.error("%s", e)
-        return 1
-    return 0
+        rc = 1
+    wedged = backend.wedged_appends
+    if wedged:
+        # An append thread is still blocked inside the Infino SDK. The
+        # interpreter joins executor threads at exit, so a normal exit would
+        # hang forever (the 2026-11-17 incident needed a manual kill). Its
+        # rows were never acked, so nothing is lost: hard-exit non-zero and
+        # let the container restart.
+        logger.error(
+            "append thread(s) still blocked in the Infino SDK (%s); "
+            "hard-exiting", ", ".join(wedged),
+        )
+        logging.shutdown()
+        os._exit(1)
+    return rc
 
 
 if __name__ == "__main__":

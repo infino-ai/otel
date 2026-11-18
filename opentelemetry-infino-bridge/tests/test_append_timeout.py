@@ -3,15 +3,18 @@
 The Infino SDK exposes no request timeout, so an append whose connection goes
 silent never raises — it would block the signal's single-thread append
 executor forever with nothing logged. The consumer therefore caps each append
-*wait* with ``asyncio.wait_for`` (see the consumer module docstring, "Append
-watchdog") and treats expiry exactly like a failed append. Contract under
-test:
+*wait* (see the consumer module docstring, "Append watchdog") and treats
+expiry exactly like a failed append. Contract under test:
 
 * the messages are **not** acked (JetStream redelivers them);
-* the xmit chain advances instead of wedging;
 * the operator sees one WARNING line, no traceback;
-* the append executor stays serial: the abandoned append keeps running in its
-  thread, so the next batch queues behind it (one writer per table holds);
+* the abandoned append keeps running in its thread, and the xmit chain holds
+  its slot until it returns: nothing is submitted behind it, so the
+  executor's unbounded work queue never parks a batch (the 2026-11-17 leak:
+  one table per watchdog period → 66 GB RSS), and one writer per table holds;
+* once it returns, the chain resumes and the next batch appends + acks;
+* an abandoned append that never returns within ``append_wedge_timeout_s``
+  makes the consumer fatal; stop() does not hang on it;
 * a disabled watchdog (``append_timeout_s=None``) lets a slow append finish.
 
 No NATS and no Infino here: a fake sink blocks on a ``threading.Event`` to
@@ -96,7 +99,13 @@ class HangingSink:
         self._log.record(f"end{n}")
 
 
-def _make_consumer(sink, *, append_timeout_s: float | None = 1.0) -> SignalConsumer:
+def _make_consumer(
+    sink,
+    *,
+    append_timeout_s: float | None = 1.0,
+    append_wedge_timeout_s: float | None = None,
+    on_fatal=None,
+) -> SignalConsumer:
     """Consumer with no NATS (never started) and no batcher pressure.
 
     The batch limits and idle/poll timeouts are set so nothing flushes or
@@ -112,6 +121,8 @@ def _make_consumer(sink, *, append_timeout_s: float | None = 1.0) -> SignalConsu
         batch_idle_timeout_s=60.0,
         poll_interval_s=60.0,
         append_timeout_s=append_timeout_s,
+        append_wedge_timeout_s=append_wedge_timeout_s,
+        on_fatal=on_fatal,
     )
 
 
@@ -169,8 +180,10 @@ async def test_append_timeout_not_acked_and_warns_without_traceback(sinks, caplo
     with caplog.at_level(logging.INFO, logger="infino_otel.consumer"):
         c._dispatch_flush(b)
         await _wait_until(lambda: c.append_timeouts == 1)
+        # The abandoned append is still running: the chain holds its slot.
+        assert c._xmit_inflight is not None
+        sink.release.set()
         await _wait_chain_empty(c)
-    sink.release.set()
 
     assert all(not m.acked for m in b.messages), "timed-out rows must not be acked"
     assert c.messages_acked == 0
@@ -202,19 +215,17 @@ async def test_executor_survives_a_timeout_and_acks_the_next_batch(sinks):
     assert all(m.acked for m in b2.messages)
 
 
-async def test_timed_out_append_still_serializes_the_next_one(sinks):
-    """Invariant 3 survives a timeout: the next append queues behind it.
+async def test_abandoned_append_holds_the_chain(sinks):
+    """Invariant 3 survives a timeout, without queueing behind the hung thread.
 
-    ``wait_for`` cancels our *wait*, not the worker thread, so the hung append
-    keeps the single-thread executor busy. Batch 2's append must not start
-    until batch 1's finishes — then it must land and ack normally.
+    The watchdog abandons our *wait*, not the worker thread, so the hung
+    append keeps the single-thread executor busy. The chain must hold: batch
+    2 stays in the queued slot (not submitted to the executor) until batch 1's
+    append returns — then it must land and ack normally.
     """
     log = EventLog()
     sink = _sink(log, sinks, hang_on=frozenset({1}))
-    # The watchdog bounds the wait *including* queue time behind a hung
-    # append, so this timeout must be generous enough for batch 2 to fit
-    # after batch 1 is released (0.3 s vs a ~0.06 s observed queue wait).
-    c = _make_consumer(sink, append_timeout_s=0.3)
+    c = _make_consumer(sink, append_timeout_s=0.05)
 
     b1 = _batch(log, 1, 1)
     b2 = _batch(log, 1, 2)
@@ -222,11 +233,11 @@ async def test_timed_out_append_still_serializes_the_next_one(sinks):
     c._dispatch_flush(b2)
 
     await _wait_until(lambda: c.append_timeouts == 1)
-    # The chain advanced (b2 promoted out of the queue into in-flight), but
-    # b2's append cannot start: it is queued behind b1 on the serial executor.
-    await _wait_until(lambda: c._xmit_queued is None and c._xmit_inflight is not None)
-    await asyncio.sleep(0.05)  # settle: give a racing start2 the chance to log
+    await asyncio.sleep(0.2)  # several watchdog periods: nothing may advance
+    assert c._xmit_queued is b2, "chain advanced past a still-running append"
+    assert c._xmit_full(), "feed/fetch gates must stay closed while held"
     assert log.entries == ["start1"], f"append overlapped a hung append: {log.entries}"
+    assert c.append_timeouts == 1
     assert all(not m.acked for m in b1.messages)
 
     sink.release.set()
@@ -254,3 +265,95 @@ async def test_disabled_watchdog_lets_a_slow_append_finish(sinks):
     await _wait_until(lambda: c.messages_acked == 2)
     assert c.append_timeouts == 0
     await _wait_chain_empty(c)
+
+
+async def test_hung_append_never_parks_batches_in_the_executor(sinks):
+    """Regression (2026-11-17): a hung append must not leak batches.
+
+    Drives the chain the way the consume loop does (dispatch only when the
+    feed gate allows) across many watchdog periods. Before the fix each
+    timeout freed the chain slot and the next batch's job was parked in the
+    executor's unbounded work queue, pinning its table forever.
+    """
+    log = EventLog()
+    sink = _sink(log, sinks, hang_on=frozenset({1}))
+    c = _make_consumer(sink, append_timeout_s=0.02)
+    executor = c._backend._append_executors["logs"]
+
+    dispatched = 0
+    deadline = time.time() + 0.5  # ~25 watchdog periods
+    while time.time() < deadline:
+        if not c._xmit_full():
+            dispatched += 1
+            c._dispatch_flush(_batch(log, 1, dispatched))
+        await asyncio.sleep(0.005)
+
+    assert executor._work_queue.qsize() == 0, "batches parked behind a hung append"
+    assert sink.n_appends == 1
+    assert dispatched == 2, "only in-flight + one queued batch may exist"
+    assert c.append_timeouts == 1
+
+
+async def test_wedged_append_goes_fatal_and_keeps_holding(sinks, caplog):
+    """An abandoned append that never returns escalates to on_fatal."""
+    log = EventLog()
+    sink = _sink(log, sinks, hang_on=frozenset({1}))
+    reasons: list[str] = []
+    c = _make_consumer(
+        sink, append_timeout_s=0.02, append_wedge_timeout_s=0.1,
+        on_fatal=reasons.append,
+    )
+    b1, b2 = _batch(log, 1, 1), _batch(log, 1, 2)
+    c._dispatch_flush(b1)
+    c._dispatch_flush(b2)
+
+    with caplog.at_level(logging.ERROR, logger="infino_otel.consumer"):
+        await _wait_until(lambda: reasons)
+    assert len(reasons) == 1 and "wedged" in reasons[0]
+    assert c._fatal == reasons[0]
+    assert any("wedged" in r.getMessage() for r in caplog.records)
+    # Still holding: nothing queued behind the blocked thread, nothing acked.
+    await asyncio.sleep(0.15)
+    assert len(reasons) == 1, "fatal must fire once"
+    assert c._xmit_queued is b2 and log.entries == ["start1"]
+    assert c.messages_acked == 0
+
+
+async def test_stop_does_not_hang_on_a_wedged_append(sinks, monkeypatch):
+    """stop() returns promptly, appends nothing more, acks nothing; the
+    backend reports the blocked thread so main can hard-exit."""
+    from infino_otel.backend import InProcessBackend
+
+    monkeypatch.setattr(InProcessBackend, "_CLOSE_APPEND_WAIT_S", 0.1)
+    log = EventLog()
+    sink = _sink(log, sinks, hang_on=frozenset({1}))
+    c = _make_consumer(sink, append_timeout_s=0.02)
+    b1, b2 = _batch(log, 1, 1), _batch(log, 1, 2)
+    c._dispatch_flush(b1)
+    c._dispatch_flush(b2)
+    await _wait_until(lambda: c.append_timeouts == 1)
+
+    await asyncio.wait_for(c.stop(), timeout=5.0)
+    assert log.entries == ["start1"], "stop() queued an append behind a blocked one"
+    assert all(not m.acked for m in b1.messages + b2.messages)
+    assert c._backend.wedged_appends == ["logs"]
+
+
+async def test_backend_refuses_to_queue_behind_a_running_append(sinks):
+    """Backstop: InProcessBackend never parks a job behind a running one."""
+    from infino_otel.backend import AppendBusyError, InProcessBackend
+
+    log = EventLog()
+    sink = _sink(log, sinks, hang_on=frozenset({1}))
+    backend = InProcessBackend({"logs": sink})
+    table = pa.table({"a": [1]})
+    first = asyncio.ensure_future(backend.append("logs", table))
+    await _wait_until(lambda: "start1" in log.entries)
+    with pytest.raises(AppendBusyError):
+        await backend.append("logs", table)
+    sink.release.set()
+    await first
+    await backend.append("logs", table)  # free again once it returned
+    assert log.entries == ["start1", "end1", "start2", "end2"]
+    await backend.close()
+    assert backend.wedged_appends == []
