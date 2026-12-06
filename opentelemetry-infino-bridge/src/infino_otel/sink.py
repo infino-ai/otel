@@ -187,11 +187,14 @@ class InfinoSink:
         hook = self.message_age_hook
         if hook is None or "observed_timestamp" not in batch.column_names:
             return
-        oldest = pc.min(batch.column("observed_timestamp"))
-        oldest_ns = oldest.as_py() if oldest is not None else None
+        # Cast to int64 ns first: the column is timestamp('ns'), whose
+        # .as_py() refuses sub-microsecond values (no lossless datetime).
+        oldest_ns = pc.min(
+            pc.cast(batch.column("observed_timestamp"), pa.int64())
+        ).as_py()
         if oldest_ns is None:  # every row null: no usable ingest stamp
             return
-        age_s = (time.time_ns() - int(oldest_ns)) / 1e9
+        age_s = (time.time_ns() - oldest_ns) / 1e9
         hook(max(0.0, age_s))
 
     def _note_append_success(self) -> None:

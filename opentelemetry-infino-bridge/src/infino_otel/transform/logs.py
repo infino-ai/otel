@@ -25,7 +25,10 @@ def transform_logs(records: list[OtlpRecord]) -> pa.RecordBatch:
 
 def _append_log(cols: dict[str, list], r: OtlpRecord) -> None:
     lr = r.record
-    cols["timestamp"].append(lr.time_unix_nano)
+    # OTLP uses 0 for "event time unknown"; the OTel logs data model says to
+    # fall back to the observed time then (stored as-is, ns since epoch —
+    # the column is timestamp('ns', tz='UTC')). Both unset stays 0 (epoch).
+    cols["timestamp"].append(lr.time_unix_nano or lr.observed_time_unix_nano)
     cols["observed_timestamp"].append(lr.observed_time_unix_nano or None)
     cols["severity_number"].append(lr.severity_number or None)
     cols["severity_text"].append(lr.severity_text or None)

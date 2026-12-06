@@ -44,6 +44,12 @@ INFINO_DATABASE=
 # this time the connection is treated as hung: the daemon exits non-zero and
 # the container restarts. 0 = keep waiting, never exit.
 # INFINO_WEDGE_TIMEOUT=300
+# Failed-append backoff cap, in seconds (default 60). After a failed Infino
+# append (left un-acked for redelivery) the signal pauses before its next
+# append: 1s, 2s, 4s, ... (+-20% jitter) up to this cap, reset by the first
+# success, so an Infino outage is never retried in a tight loop. NATS holds
+# the backlog meanwhile. 0 disables the backoff.
+# INFINO_FAILURE_BACKOFF=60
 
 # --- Tables (created if missing) ------------------------------------------
 LOGS_TABLE=otel_logs

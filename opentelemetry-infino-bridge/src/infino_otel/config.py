@@ -87,6 +87,12 @@ class Config:
     # (~90 s of backoff). ``None`` (``INFINO_WEDGE_TIMEOUT`` <= 0) holds
     # forever instead.
     infino_wedge_timeout: float | None
+    # Cap, in seconds, of the per-signal backoff after a failed append: the
+    # signal holds 1 s, 2 s, 4 s, ... (±20% jitter) up to this before its
+    # next append, resetting on the first success, so an Infino-side failure
+    # is never retried in a tight perpetual loop. ``None``
+    # (``INFINO_FAILURE_BACKOFF`` <= 0) disables it.
+    infino_failure_backoff: float | None
 
     # Tables (one per signal)
     logs_table: str
@@ -176,6 +182,8 @@ def load_config() -> Config:
     timeout_s = _env_float("INFINO_TIMEOUT", 30.0)
     # Wedged-append escalation: <= 0 disables it (see Config.infino_wedge_timeout).
     wedge_s = _env_float("INFINO_WEDGE_TIMEOUT", 300.0)
+    # Failed-append backoff cap: <= 0 disables it (see Config.infino_failure_backoff).
+    backoff_s = _env_float("INFINO_FAILURE_BACKOFF", 60.0)
 
     return Config(
         infino_url=infino_url,
@@ -183,6 +191,7 @@ def load_config() -> Config:
         infino_database=_env_str("INFINO_DATABASE"),
         infino_timeout=timeout_s if timeout_s > 0 else None,
         infino_wedge_timeout=wedge_s if wedge_s > 0 else None,
+        infino_failure_backoff=backoff_s if backoff_s > 0 else None,
         logs_table=_env_str("LOGS_TABLE", "otel_logs"),
         metrics_table=_env_str("METRICS_TABLE", "otel_metrics"),
         traces_table=_env_str("TRACES_TABLE", "otel_traces"),

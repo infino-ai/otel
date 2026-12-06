@@ -115,3 +115,109 @@ def test_validator_passes_on_real_schemas():
     for schema in ALL_SCHEMAS:
         errors = validate_against_proto(schema.signal, schema)
         assert errors == [], f"{schema.signal}: unexpected validation errors: {errors}"
+
+
+# ---------------------------------------------------------------------------
+# Timestamp typing (OTLP *_unix_nano → timestamp('ns', tz='UTC'))
+# ---------------------------------------------------------------------------
+
+
+def test_generated_timestamp_columns_are_utc_ns():
+    """A generated column is a UTC ns timestamp iff its source is *_unix_nano."""
+    sys.path.insert(0, str(REPO_ROOT / "src"))
+    import importlib
+
+    ts = pa.timestamp("ns", tz="UTC")
+    seen = 0
+    for signal in ("logs", "metrics", "traces"):
+        mod = importlib.import_module(f"infino_otel.schemas.{signal}")
+        for field in mod.SCHEMA:
+            source = mod.COLUMN_SOURCES[field.name]
+            if source.endswith("_unix_nano"):
+                seen += 1
+                assert field.type == ts, f"{signal}.{field.name}: {field.type}"
+            else:
+                assert not pa.types.is_timestamp(field.type), (
+                    f"{signal}.{field.name}: timestamp without *_unix_nano source"
+                )
+    assert seen == 5  # logs ×2, traces ×2, metrics ×1
+
+
+def _mutated_logs_column(index: int, **changes):
+    import copy
+
+    sys.path.insert(0, str(REPO_ROOT))
+    from tools.generate_schemas import LOGS_SCHEMA
+
+    schema = copy.deepcopy(LOGS_SCHEMA)
+    for k, v in changes.items():
+        setattr(schema.columns[index], k, v)
+    return schema
+
+
+def test_validator_rejects_unix_nano_column_not_typed_timestamp():
+    sys.path.insert(0, str(REPO_ROOT))
+    from tools.generate_schemas import validate_against_proto
+
+    # Column 0 is timestamp ← time_unix_nano.
+    errors = validate_against_proto("logs", _mutated_logs_column(0, pa_type="int64()"))
+    assert any("time_unix_nano" in e and "must" in e for e in errors), errors
+
+
+def test_validator_rejects_timestamp_type_without_unix_nano_source():
+    sys.path.insert(0, str(REPO_ROOT))
+    from tools.generate_schemas import TIMESTAMP, validate_against_proto
+
+    # Column 2 is severity_number (int32).
+    errors = validate_against_proto("logs", _mutated_logs_column(2, pa_type=TIMESTAMP))
+    assert any("severity_number" in e for e in errors), errors
+
+
+def test_time_guard_passes_on_real_protos():
+    sys.path.insert(0, str(REPO_ROOT))
+    from tools.generate_schemas import check_time_fields
+
+    assert check_time_fields() == []
+
+
+def test_time_guard_flags_fields_outside_the_convention(monkeypatch):
+    """A future proto with a milli/second/Timestamp field must fail the
+    generator instead of landing as a plain integer column."""
+    import types
+
+    from google.protobuf import descriptor_pb2, descriptor_pool, timestamp_pb2
+
+    sys.path.insert(0, str(REPO_ROOT))
+    from tools.generate_schemas import check_time_fields
+
+    F = descriptor_pb2.FieldDescriptorProto
+    fdp = descriptor_pb2.FileDescriptorProto(
+        name="fake_time.proto", package="fake",
+        dependency=["google/protobuf/timestamp.proto"],
+    )
+    msg = fdp.message_type.add(name="Rec")
+    for i, (name, ftype, type_name) in enumerate([
+        ("time_unix_nano", F.TYPE_FIXED64, None),        # ok
+        ("aggregation_temporality", F.TYPE_INT32, None),  # not time-like
+        ("time_unix_milli", F.TYPE_FIXED64, None),        # wrong unit
+        ("start_seconds", F.TYPE_INT64, None),            # wrong unit
+        ("end_time_unix_nano", F.TYPE_INT64, None),       # wrong proto type
+        ("created", F.TYPE_MESSAGE, ".google.protobuf.Timestamp"),
+    ], start=1):
+        f = msg.field.add(name=name, number=i, type=ftype, label=F.LABEL_OPTIONAL)
+        if type_name:
+            f.type_name = type_name
+    pool = descriptor_pool.DescriptorPool()
+    pool.AddSerializedFile(timestamp_pb2.DESCRIPTOR.serialized_pb)
+    fake = types.ModuleType("fake_time_pb2")
+    fake.DESCRIPTOR = pool.Add(fdp) or pool.FindFileByName("fake_time.proto")
+    monkeypatch.setitem(sys.modules, "fake_time_pb2", fake)
+
+    errors = check_time_fields(["fake_time_pb2"])
+    flagged = {e.split(":")[0] for e in errors}
+    assert flagged == {
+        "fake.Rec.time_unix_milli",
+        "fake.Rec.start_seconds",
+        "fake.Rec.end_time_unix_nano",
+        "fake.Rec.created",
+    }, errors

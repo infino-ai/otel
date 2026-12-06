@@ -14,7 +14,7 @@ from infino_otel.config import load_config  # noqa: E402
 # All env vars config.py reads; tests clear these and set what they need.
 _ALL_VARS = (
     "INFINO_URL", "INFINO_KEY", "INFINO_DATABASE", "INFINO_TIMEOUT",
-    "INFINO_WEDGE_TIMEOUT",
+    "INFINO_WEDGE_TIMEOUT", "INFINO_FAILURE_BACKOFF",
     "LOGS_TABLE", "METRICS_TABLE", "TRACES_TABLE",
     "NATS_URL", "FETCH_BATCH_SIZE",
     "BATCH_MAX_ROWS", "BATCH_MAX_BYTES", "BATCH_IDLE_TIMEOUT_S", "ACK_CHUNK_ROWS",
@@ -164,3 +164,17 @@ def test_empty_string_treated_as_unset(monkeypatch):
     monkeypatch.setenv("LOGS_TABLE", "")
     cfg = load_config()
     assert cfg.logs_table == "otel_logs"
+
+
+def test_infino_failure_backoff_default_and_parsing(monkeypatch):
+    monkeypatch.setenv("INFINO_URL", "https://host/db")
+    assert load_config().infino_failure_backoff == 60.0
+    monkeypatch.setenv("INFINO_FAILURE_BACKOFF", "15")
+    assert load_config().infino_failure_backoff == 15.0
+
+
+@pytest.mark.parametrize("raw", ["0", "-1"])
+def test_infino_failure_backoff_zero_disables(monkeypatch, raw):
+    monkeypatch.setenv("INFINO_URL", "https://host/db")
+    monkeypatch.setenv("INFINO_FAILURE_BACKOFF", raw)
+    assert load_config().infino_failure_backoff is None

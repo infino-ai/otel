@@ -40,6 +40,7 @@ class FakeConsumer:
         self.messages_acked = 0
         self.decode_errors = 0
         self.append_timeouts = 0
+        self.append_backoff_seconds = 0.0
         self.rows_received = 0
         self.bytes_received = 0
         self._pending = 0

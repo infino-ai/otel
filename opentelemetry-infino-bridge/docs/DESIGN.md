@@ -294,9 +294,12 @@ loop or spins on a hung connection. The layers:
 | ----- | ------- | -------- | ---------- |
 | Sink append | `503` (transient) | Exponential backoff `0.5s → 30s`, ≤ 8 retries (9 attempts, ~91 s), then raise → not acked | ~91 s per batch, then JetStream redelivery |
 | Sink append | `413` (over cap) | Split the batch in half and append the halves | — (finite: a single row is the floor) |
-| Sink append | `412` / `400` (permanent) | Raise → not acked | JetStream redelivery cadence |
+| Sink append | `412` / `400` / other errors | Raise → not acked; the signal then backs off (next row) | Failed-append backoff, then JetStream redelivery |
+| Failed append (any of the above after the sink gives up, or a watchdog timeout) | Hold the signal (no fetch, no append) `1s → 2s → 4s → … → INFINO_FAILURE_BACKOFF` (60 s), ±20% jitter; reset on the first success | ≤ 1 append attempt per signal per 60 s during an outage |
 | Append watchdog | Append slower than `INFINO_TIMEOUT` (30 s) | Warn (one line, no traceback) → not acked; the append thread is *not* cancelled, so the signal **holds** (no new fetch/append) until it returns | 30 s per batch, then JetStream redelivery |
 | Wedged append | Abandoned append still running after `INFINO_WEDGE_TIMEOUT` (300 s) | Consumer fatal → daemon exits non-zero (hard exit if the thread is still blocked) → container restart | 300 s, then restart + redelivery |
+| Schema migration (startup) | `ConflictError` (stale schema version: Infino Cloud reads lag writes) or `503` | Re-read, re-diff, retry: `2s → 4s → … → 60s`, ±20% jitter, 6 retries | ~2 min, then exit → Docker restart backoff |
+| Daemon / one-shot exit | Any startup failure | Docker `restart: unless-stopped` (daemon only; the `schema-check` one-shot never restarts): 100 ms doubling to 1 min, reset after 10 s up | ≤ ~1 restart per minute while failing fast |
 | NATS connection | Lost | Exponential backoff `1s → 30s`, rebind the consumer, respawn the loop | 30 s cap |
 | JetStream | Un-acked message | Redeliver after `ack_wait` (600 s) | **600 s** |
 | Backpressure | Over-delivery | Pull consumer's `max_ack_pending` (501024) | The server will not over-deliver |
@@ -325,6 +328,20 @@ itself is not cancelled (a running thread cannot be killed), so it keeps the
 executor busy. `0` disables the watchdog. If the server did commit the batch
 and only the response was lost, redelivery duplicates those rows: the accepted
 at-least-once tradeoff.
+
+**Failed appends back off (`INFINO_FAILURE_BACKOFF`, default 60 s).** Before
+this, a failed append left its batch un-acked and the next flushed batch
+appended at once: against a fast-failing Infino (a cloud-side outage, or a
+read-after-write-lagged schema refusing batches) that was a perpetual retry
+loop at the flush rate — at least once a second per signal, more under load
+— on top of the un-acked window redelivering every `ack_wait`. Now the xmit
+task keeps the chain's in-flight slot after a failure for 1 s, 2 s, 4 s, …
+up to the cap (±20% jitter, so the three signals do not retry in lockstep);
+holding the slot closes the feed and fetch gates, so nothing new is fetched
+and JetStream keeps the backlog. The first successful append resets it. The
+ack contract is untouched: failed messages stay un-acked. Exposed as
+`infino_otel_append_backoff_seconds_total{signal}`; each hold logs one
+warning line. `0` disables it.
 
 **Abandoned appends hold the signal (`INFINO_WEDGE_TIMEOUT`, default 300 s).**
 Nothing is ever queued behind an abandoned append. The timed-out batch is
@@ -383,6 +400,7 @@ throttle interaction above):
 
 * `infino_otel_infino_retries_total{signal}` — counter (transient 503 retries)
 * `infino_otel_infino_errors_total{signal, type}` — counter, `type` ∈ {`503`, `413`, `conflict`, `timeout`, `other`}
+* `infino_otel_append_backoff_seconds_total{signal}` — counter, seconds the signal held after failed appends (`INFINO_FAILURE_BACKOFF`); rising means Infino appends are failing and the bridge is backing off
 * `infino_otel_sink_consecutive_append_failures{signal}` — gauge (consecutive failed appends; sustained-failure signal, resets to `0` on a successful append)
 
 **Ingest / queue depth** (the backpressure view):
@@ -425,7 +443,7 @@ A helper script, `tools/generate_schemas.py`:
    `Metric`, `Span`).
 3. Applies a **mapping table** (hand-written, per signal) that decides:
    - which proto fields become top-level columns (e.g. `time_unix_nano` →
-     `timestamp` int64, `trace_id` bytes → `trace_id` utf8 hex),
+     `timestamp` timestamp(ns, UTC), `trace_id` bytes → `trace_id` utf8 hex),
    - which fields are **flattened** (e.g. `AnyValue` body → `body`
      large_utf8 via type dispatch),
    - which fields are **serialized** (e.g. `attributes` KeyValue list →
@@ -442,14 +460,96 @@ columns plus a JSON column for structured attributes — not a 1:1
 column-per-proto-field schema (which would be unwieldy: `Metric` has five
 data-point variants, `Span` has events and links, etc.).
 
+### Timestamps
+
+Every OTLP timestamp is a `fixed64` field named `*_unix_nano`: nanoseconds
+since the Unix epoch, UTC. That is the only time encoding in the OTLP protos
+(checked across every installed module, profiles included: no
+`google.protobuf.Timestamp`, no milli/micro/second fields). Sources that
+stamp in other units (e.g. epoch seconds in a log file) are converted by the
+collector's receivers before export, so the bridge only ever sees ns.
+
+So the generator types every column sourced from a `*_unix_nano` field as
+`timestamp('ns', tz='UTC')`: the values pass through unchanged (no divide, no
+precision lost — sub-millisecond span durations survive), and the column is
+a real time type to Infino and to OpenSearch on top of it (date field: time
+picker, range, sort, date histograms) rather than a bare int64. Two guards
+keep the rule honest across `opentelemetry-proto` upgrades:
+
+- a column is a timestamp **iff** its source field ends in `_unix_nano`,
+  and a direct source field must be `fixed64`;
+- `check_time_fields` fails generation if any field in the source modules
+  looks time-like (`time`, `unix`, `epoch`, `nano`, `milli`, `micro`,
+  `seconds`, …, or a `google.protobuf.Timestamp`) but does not follow the
+  convention, so a new encoding is mapped deliberately instead of landing as
+  an integer.
+
+OTLP uses `0` for "unknown". The logs transform follows the OTel logs data
+model and falls back to `observed_time_unix_nano` when `time_unix_nano` is
+0 (both 0 stays 0, the epoch: the column is non-nullable); the metrics
+transform stores an unset data-point time as null.
+
+### Schema migration of existing tables
+
+A table keeps the schema it was created with, so a bridge release that
+changes `schemas/*.py` would otherwise have every append refused by an
+existing table (a 400 the sink treats as a non-fatal failure: no ack,
+endless redelivery, a silently growing backlog). `schema_migrate.py`
+reconciles each existing table with the generated schema, column by column,
+against Infino's own schema document (`Connection.schema`); the expected
+document comes from creating the table in a throwaway `memory://`
+connection, so there is no hand-kept type mapping.
+
+Infino accepts *any* in-place type change and silently nulls or truncates
+data that does not fit (int64 → int32 nulls large values, string → int64
+nulls everything, float64 → int64 truncates), so the bridge applies only an
+explicit allow-list of lossless changes, as one compare-and-set patch per
+table (`expected_schema_id`):
+
+| difference | action |
+| ---------- | ------ |
+| `i64` → `timestamp_ns` (UTC) | convert in place (same values, reinterpreted as ns since epoch) |
+| column missing from the table | add it, nullable (existing rows read null), with its FTS index |
+| table non-nullable, schema nullable | relax to nullable |
+| table nullable, schema non-nullable | tolerated (an in-place conversion makes a column nullable, and it cannot be made non-nullable again while the table holds rows; the bridge never writes nulls to it) |
+| table column the bridge does not write | tolerated if nullable; unsafe if non-nullable |
+| anything else (re-typing, narrowing, a changed index, a column still `converting_from` an earlier change) | **unsafe** |
+| more than half the expected columns missing | **unsafe**: not a bridge table (e.g. a mistyped `*_TABLE`); nothing is grafted onto it |
+
+Infino Cloud can serve the previous schema version for a while after a
+change (observed on a 7M-row table). So a migration is verified against the
+document the patch itself returns, not a fresh read, and a patch refused
+with `ConflictError` (it carried a stale `schema_id`) is re-read, re-diffed
+— usually "already migrated" — and retried (6 × 5 s) before giving up.
+
+Any unsafe difference in any table changes **nothing in any table**. Tables
+are never dropped, renamed, or re-typed outside the allow-list. (The Infino
+SDK has no table rename; to start fresh instead, point `*_TABLE` at new
+names and the old tables stay as they are.)
+
+It runs in two places, both before anything writes:
+
+- **The `schema-check` compose service** — a one-shot container from the
+  daemon's image (`infino-otel-schema migrate`, `restart: "no"`); the daemon
+  `depends_on` it with `service_completed_successfully`. On an unsafe
+  difference it exits 3, so `docker compose up` fails at once with
+  "dependency failed to start" and the daemon never starts — no restart
+  loop burying the report (`docker compose logs schema-check`).
+- **The daemon's `main()`**, before the fork backend (after a VM reboot
+  Docker restarts the daemon without re-running the one-shot). Unsafe →
+  logs the report and exits 3.
+
+`infino-otel-schema check` is the read-only report (exit 0 up to date,
+1 safe changes pending, 3 unsafe; 2 configuration error).
+
 ### Generated schemas (v1)
 
 **`otel_logs`** (from `LogRecord`):
 
 | column | type | source |
 | ------ | ---- | ------ |
-| `timestamp` | int64 (ns) | `time_unix_nano` |
-| `observed_timestamp` | int64 (ns), nullable | `observed_time_unix_nano` |
+| `timestamp` | timestamp(ns, UTC) | `time_unix_nano`; `observed_time_unix_nano` when unset (0) |
+| `observed_timestamp` | timestamp(ns, UTC), nullable | `observed_time_unix_nano` |
 | `severity_number` | int32, nullable | `severity_number` |
 | `severity_text` | large_utf8, nullable | `severity_text` |
 | `body` | large_utf8 | `body` (AnyValue → text) |
@@ -466,8 +566,8 @@ Index: FTS on `body`, `severity_text`.
 
 | column | type | source |
 | ------ | ---- | ------ |
-| `timestamp` | int64 (ns) | `start_time_unix_nano` |
-| `end_timestamp` | int64 (ns) | `end_time_unix_nano` |
+| `timestamp` | timestamp(ns, UTC) | `start_time_unix_nano` |
+| `end_timestamp` | timestamp(ns, UTC) | `end_time_unix_nano` |
 | `name` | large_utf8 | `name` |
 | `kind` | int32, nullable | `kind` (SpanKind) |
 | `trace_id` | large_utf8, nullable | `trace_id` (bytes → hex) |
@@ -498,7 +598,7 @@ stores data-point fields that apply across variants:
 | `metric_type` | large_utf8 | oneof discriminator: `gauge`/`sum`/`histogram`/`exp_hist`/`summary` |
 | `is_monotonic` | bool, nullable | `sum.is_monotonic` |
 | `aggregation_temporal` | int32, nullable | `sum.aggregation_temporality` |
-| `timestamp` | int64 (ns), nullable | data point `time_unix_nano` |
+| `timestamp` | timestamp(ns, UTC), nullable | data point `time_unix_nano` |
 | `value` | double, nullable | gauge/sum value |
 | `count` | int64, nullable | histogram/summary count |
 | `sum` | double, nullable | histogram/summary sum |
@@ -527,11 +627,16 @@ per service:
 
 ```
 nats          nats:2-alpine (official)          JetStream, durable store
+schema-check  the daemon's image, one-shot      migrate existing tables, exit
 infino-otel   python:3.14-slim + the daemon     the consumer/writer
 collector     otel/Dockerfile.collector (ocb)   OTLP in → NATS out
 ```
 
-Startup ordering is enforced by healthcheck dependencies: `nats` must be
+(plus `nats-exporter`, the Prometheus exporter for the dashboard.)
+
+Startup ordering is enforced by dependencies: `schema-check` must exit 0
+before `infino-otel` starts (see "Schema migration of existing tables"),
+`nats` must be
 healthy before `infino-otel` starts (the daemon connects at boot), and
 `infino-otel` must be healthy before `collector` starts — the daemon is what
 creates `otel-stream`, and a JetStream publish before the stream exists
@@ -612,6 +717,7 @@ annotated list:
 | `INFINO_DATABASE` | — | Database name, appended to `INFINO_URL` if the URL has no path. Created at startup if missing. |
 | `INFINO_TIMEOUT` | `30` | **Append watchdog**, seconds: an Infino append slower than this is treated as failed (warn, do not ack → redelivery). Bounds a hung connection; the Infino SDK exposes no request timeout. `0` disables it. See "Retry and backoff". |
 | `INFINO_WEDGE_TIMEOUT` | `300` | **Wedged-append escalation**, seconds: after a watchdog timeout the signal holds until the abandoned append returns; past this, the daemon exits non-zero so the container restarts with a fresh connection. Must exceed the sink's ~91 s 503-retry budget. `0` = hold forever. See "Retry and backoff". |
+| `INFINO_FAILURE_BACKOFF` | `60` | **Failed-append backoff cap**, seconds: after a failed append the signal holds 1 s, 2 s, 4 s, … (±20% jitter) up to this before its next append; reset by a success. `0` disables it. See "Retry and backoff". |
 | `LOGS_TABLE` | `otel_logs` | Table for OTel logs (created if missing). |
 | `METRICS_TABLE` | `otel_metrics` | Table for OTel metrics (created if missing). |
 | `TRACES_TABLE` | `otel_traces` | Table for OTel traces (created if missing). |
@@ -670,6 +776,7 @@ infino-otel/
 │   ├── batcher.py                # rows/bytes/idle batcher
 │   ├── backend.py                # Backend seam: InProcessBackend / ForkBackend
 │   ├── sink.py                   # InfinoSink: table mgmt, batched append, retry/split
+│   ├── schema_migrate.py         # existing tables → generated schemas (lossless only); infino-otel-schema CLI
 │   ├── consumer.py               # per-signal pull consumer, xmit chain, ack pacing
 │   ├── metrics.py                # prometheus_client: rates, errors, latency
 │   └── main.py                   # asyncio entrypoint: wire consumers → sinks, /metrics

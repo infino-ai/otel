@@ -8,8 +8,8 @@ import pyarrow as pa
 TABLE_DEFAULT = 'otel_logs'
 
 SCHEMA = pa.schema([
-    pa.field('timestamp', pa.int64(), nullable=False),  # Log event time, nanoseconds since epoch
-    pa.field('observed_timestamp', pa.int64(), nullable=True),  # Time the log was observed, nanoseconds since epoch
+    pa.field('timestamp', pa.timestamp('ns', tz='UTC'), nullable=False),  # Log event time (falls back to observed time when unset)
+    pa.field('observed_timestamp', pa.timestamp('ns', tz='UTC'), nullable=True),  # Time the log was observed
     pa.field('severity_number', pa.int32(), nullable=True),  # OTel SeverityNumber enum value
     pa.field('severity_text', pa.large_utf8(), nullable=True),  # Severity text (e.g. INFO, ERROR)
     pa.field('body', pa.large_utf8(), nullable=False),  # Log body flattened to text

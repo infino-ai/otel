@@ -15,13 +15,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from infino_otel import decode  # noqa: E402
 from infino_otel.transform import transform_metrics  # noqa: E402
-from tests.helpers import load_fixture, j  # noqa: E402
+from tests.helpers import rows_ns, load_fixture, j  # noqa: E402
 
 
 def _rows() -> list[dict]:
-    """Transform output as plain dicts (RecordBatch → to_pylist)."""
+    """Transform output as plain dicts (timestamps as int64 ns)."""
     rb = transform_metrics(decode.decode("metrics", load_fixture("metrics")))
-    return rb.to_pylist()
+    return rows_ns(rb)
 
 
 class TestMetricTransform:

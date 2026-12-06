@@ -34,6 +34,7 @@ import urllib.request
 from pathlib import Path
 
 import infino
+import pyarrow as pa
 import nats
 from opentelemetry.proto.collector.logs.v1 import logs_service_pb2
 from opentelemetry.proto.logs.v1 import logs_pb2
@@ -115,7 +116,12 @@ def _read_back(db, table: str) -> list[dict]:
         return []
     t = db.query_sql(f"SELECT * FROM {table}")
     cols = t.column_names
-    col_vals = t.to_pydict()
+    # Timestamp columns (timestamp('ns', tz='UTC')) compare as int64 ns.
+    col_vals = {
+        c: (t[c].cast(pa.int64()) if pa.types.is_timestamp(t[c].type)
+            else t[c]).to_pylist()
+        for c in cols
+    }
     return [{c: col_vals[c][i] for c in cols} for i in range(t.num_rows)]
 
 

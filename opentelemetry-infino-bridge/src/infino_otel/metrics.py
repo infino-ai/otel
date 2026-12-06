@@ -21,6 +21,7 @@ Metrics exposed (see DESIGN.md "Metrics endpoint"):
 - ``infino_otel_infino_appends_total{signal}`` — counter
 - ``infino_otel_infino_retries_total{signal}`` — counter
 - ``infino_otel_infino_errors_total{signal, type}`` — counter, type ∈ {503, 413, conflict, timeout, other}
+- ``infino_otel_append_backoff_seconds_total{signal}`` — counter, seconds the signal held after failed appends (``INFINO_FAILURE_BACKOFF``); rising = Infino appends are failing and the bridge is backing off
 - ``infino_otel_messages_received_total{signal}`` — counter
 - ``infino_otel_messages_acked_total{signal}`` — counter
 - ``infino_otel_rows_received_total{signal}`` — counter
@@ -195,6 +196,13 @@ class Metrics:
             registry=self._registry,
         )
         self._retries = {sig: _retries.labels(signal=sig) for sig in SIGNALS}
+        _backoff = Counter(
+            "infino_otel_append_backoff_seconds_total",
+            "Seconds the signal held (no fetch, no append) after failed appends",
+            ["signal"],
+            registry=self._registry,
+        )
+        self._append_backoff = {sig: _backoff.labels(signal=sig) for sig in SIGNALS}
         _errors = Counter(
             "infino_otel_infino_errors_total",
             "Infino append errors by type",
@@ -299,7 +307,7 @@ class Metrics:
                 "rows_appended": 0, "bytes_appended": 0, "batches_appended": 0,
                 "retries": 0, "errors": 0,
                 "messages_received": 0, "messages_acked": 0, "decode_errors": 0,
-                "append_timeouts": 0,
+                "append_timeouts": 0, "append_backoff_seconds": 0.0,
                 "rows_received": 0, "bytes_received": 0,
             }
             for sig in SIGNALS
@@ -433,6 +441,10 @@ class Metrics:
         last["messages_acked"] = consumer.messages_acked
         last["decode_errors"] = consumer.decode_errors
         last["append_timeouts"] = consumer.append_timeouts
+        self._append_backoff[sig].inc(
+            consumer.append_backoff_seconds - last["append_backoff_seconds"]
+        )
+        last["append_backoff_seconds"] = consumer.append_backoff_seconds
         last["rows_received"] = consumer.rows_received
         last["bytes_received"] = consumer.bytes_received
 

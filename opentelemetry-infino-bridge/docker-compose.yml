@@ -1,9 +1,12 @@
 #
 # E2E docker-compose for infino-otel.
 #
-# Four services:
+# Five services:
 #   nats          NATS JetStream server (official image, major-pinned).
 #                 Producers write here; the daemon consumes from here.
+#   schema-check  one-shot (same image as the daemon): migrates existing
+#                 Infino tables to the bridge's schema (lossless changes
+#                 only) and exits; the daemon starts only if it succeeds.
 #   infino-otel   the daemon: consumes the three OTel subjects and appends
 #                 them to Infino.
 #   collector     a custom OTel Collector with the NATS exporter compiled in
@@ -35,6 +38,18 @@
 # For Infino Cloud, set INFINO_URL / INFINO_KEY / INFINO_DATABASE in `.env`
 # (see env-example).
 #
+# Infino connection + table names, shared by schema-check and the daemon.
+x-infino-env: &infino-env
+  # Defaults point at the local /data volume (E2E).
+  # For Infino Cloud, set these in .env (see env-example).
+  INFINO_URL: ${INFINO_URL:-/data/infino}
+  INFINO_KEY: ${INFINO_KEY:-}
+  INFINO_DATABASE: ${INFINO_DATABASE:-}
+  # Tables (create if missing).
+  LOGS_TABLE: ${LOGS_TABLE:-otel_logs}
+  METRICS_TABLE: ${METRICS_TABLE:-otel_metrics}
+  TRACES_TABLE: ${TRACES_TABLE:-otel_traces}
+
 services:
   # NATS JetStream. Durable store on the nats-data volume; the monitoring
   # port (8222) is for the healthcheck only and is not exposed.
@@ -53,16 +68,33 @@ services:
       retries: 3
     restart: unless-stopped
 
+  # Schema gate: brings existing tables up to the schema this image writes
+  # (e.g. int64 → timestamp time columns) before the daemon starts. Only
+  # lossless changes are applied; on any unsafe difference it changes
+  # nothing and exits 3, so `docker compose up` fails with "dependency
+  # failed to start" and the daemon never starts (no restart loop hiding
+  # the error). Read the report with `docker compose logs schema-check`.
+  # The daemon repeats the same check at startup (e.g. after a VM reboot,
+  # when Docker restarts it without re-running this).
+  schema-check:
+    image: infino-otel:dev
+    entrypoint: ["infino-otel-schema"]
+    # Read-only report instead: docker compose run --rm schema-check check
+    command: ["migrate"]
+    environment:
+      <<: *infino-env
+    volumes:
+      - infino-otel:/data
+    healthcheck:
+      disable: true
+    restart: "no"
+
   infino-otel:
     image: infino-otel:dev
     build:
       context: .
     environment:
-      # Infino connection. Defaults point at the local /data volume (E2E).
-      # For Infino Cloud, set these in .env (see env-example).
-      INFINO_URL: ${INFINO_URL:-/data/infino}
-      INFINO_KEY: ${INFINO_KEY:-}
-      INFINO_DATABASE: ${INFINO_DATABASE:-}
+      <<: *infino-env
       # Append watchdog: an Infino append slower than this is treated as
       # failed — no ack, so JetStream redelivers it. Bounds a hung connection
       # (the Infino SDK has no request timeout of its own). 0 disables it.
@@ -72,10 +104,10 @@ services:
       # has not returned within this many seconds the daemon exits non-zero
       # and the container restarts. 0 = hold forever, never exit.
       INFINO_WEDGE_TIMEOUT: ${INFINO_WEDGE_TIMEOUT:-300}
-      # Tables (create if missing).
-      LOGS_TABLE: ${LOGS_TABLE:-otel_logs}
-      METRICS_TABLE: ${METRICS_TABLE:-otel_metrics}
-      TRACES_TABLE: ${TRACES_TABLE:-otel_traces}
+      # Failed-append backoff cap: after a failed append the signal pauses
+      # 1s, 2s, 4s, ... (jittered) up to this many seconds before the next
+      # one, reset by a success; NATS holds the backlog. 0 disables it.
+      INFINO_FAILURE_BACKOFF: ${INFINO_FAILURE_BACKOFF:-60}
       # NATS connection: the compose service name; the server listens on the
       # standard 4222 internally.
       NATS_URL: nats://nats
@@ -102,6 +134,8 @@ services:
     depends_on:
       nats:
         condition: service_healthy
+      schema-check:
+        condition: service_completed_successfully
     restart: unless-stopped
 
   # Prometheus exporter for the NATS server (official prometheus-nats-exporter
