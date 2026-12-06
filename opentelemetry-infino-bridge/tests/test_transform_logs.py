@@ -11,13 +11,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from infino_otel import decode  # noqa: E402
 from infino_otel.transform import transform_logs  # noqa: E402
-from tests.helpers import load_fixture, j  # noqa: E402
+from tests.helpers import rows_ns, load_fixture, j  # noqa: E402
 
 
 def _rows() -> list[dict]:
-    """Transform output as plain dicts (RecordBatch → to_pylist)."""
+    """Transform output as plain dicts (timestamps as int64 ns)."""
     rb = transform_logs(decode.decode("logs", load_fixture("logs")))
-    return rb.to_pylist()
+    return rows_ns(rb)
 
 
 class TestLogTransform:
@@ -93,3 +93,44 @@ class TestLogSchemaConformance:
             assert set(r.keys()) == expected_keys, (
                 f"key mismatch: {set(r.keys()) ^ expected_keys}"
             )
+
+
+def _one_log(time_ns: int, observed_ns: int):
+    """Transform a single LogRecord with the given event/observed times."""
+    from opentelemetry.proto.collector.logs.v1 import logs_service_pb2
+
+    req = logs_service_pb2.ExportLogsServiceRequest()
+    lr = req.resource_logs.add().scope_logs.add().log_records.add()
+    lr.time_unix_nano = time_ns
+    lr.observed_time_unix_nano = observed_ns
+    lr.body.string_value = "x"
+    rb = transform_logs(decode.decode("logs", req.SerializeToString()))
+    return rb, rows_ns(rb)[0]
+
+
+class TestLogTimestamps:
+    """OTLP *_unix_nano → timestamp('ns', tz='UTC'), values unchanged."""
+
+    def test_columns_are_utc_ns_timestamps(self):
+        import pyarrow as pa
+
+        rb, _ = _one_log(1, 2)
+        for name in ("timestamp", "observed_timestamp"):
+            assert rb.schema.field(name).type == pa.timestamp("ns", tz="UTC")
+
+    def test_sub_microsecond_precision_kept(self):
+        _, r = _one_log(1_700_000_000_000_000_123, 1_700_000_000_000_000_456)
+        assert r["timestamp"] == 1_700_000_000_000_000_123
+        assert r["observed_timestamp"] == 1_700_000_000_000_000_456
+
+    def test_unknown_event_time_falls_back_to_observed(self):
+        # OTLP 0 = unknown; the OTel logs data model says use observed time.
+        _, r = _one_log(0, 1_700_000_000_000_000_789)
+        assert r["timestamp"] == 1_700_000_000_000_000_789
+        assert r["observed_timestamp"] == 1_700_000_000_000_000_789
+
+    def test_both_times_unknown(self):
+        # Nothing to fall back to: the non-nullable column keeps 0 (epoch).
+        _, r = _one_log(0, 0)
+        assert r["timestamp"] == 0
+        assert r["observed_timestamp"] is None

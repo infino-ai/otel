@@ -79,6 +79,19 @@ refuses to submit an append while the previous one is still running
 (:class:`~infino_otel.backend.AppendBusyError`), so the parked-job leak is
 structurally impossible.
 
+**Failed appends back off (``INFINO_FAILURE_BACKOFF``).** A failed append
+(any error the sink did not retry away, or a watchdog timeout) leaves its
+messages un-acked, and the next flushed batch would otherwise append at once:
+against a fast-failing Infino (a cloud-side outage, a read-after-write-lagged
+schema refusing the batch) that is a perpetual retry loop at the flush rate,
+at least once a second per signal. So after a failure the xmit task keeps the
+chain's in-flight slot for an exponential backoff — 1 s, 2 s, 4 s, ... capped
+at ``append_failure_backoff_s`` (default 60 s), ±20% jitter so the signals do
+not retry in lockstep — and the first successful append resets it. Holding
+the slot engages the feed and fetch gates, so nothing new is fetched and
+JetStream keeps the backlog; the ack contract is unchanged (failed messages
+stay un-acked and redeliver after ``ack_wait``).
+
 **Processing model (overlap, with a 1-deep WIP bound).**
 Decode+transform and the Infino append run on the consumer's
 :class:`~infino_otel.backend.Backend` (in-process worker threads, or the
@@ -121,6 +134,7 @@ from __future__ import annotations
 import asyncio
 import itertools
 import logging
+import random
 import time
 from typing import Callable
 
@@ -179,6 +193,12 @@ BACKLOG_INFO_TIMEOUT_S = 3.0
 ACK_WAIT_S = 600.0
 
 
+# First failed-append backoff step, seconds; doubles per consecutive failure
+# up to append_failure_backoff_s (see module docstring, "Failed appends back
+# off"). A module constant so tests can shrink the time scale.
+_FAILURE_BACKOFF_BASE_S = 1.0
+
+
 class SignalConsumer:
     """Ingest one signal from NATS JetStream into an Infino table."""
 
@@ -200,6 +220,7 @@ class SignalConsumer:
         ack_chunk_rows: int = 50,
         append_timeout_s: float | None = None,
         append_wedge_timeout_s: float | None = None,
+        append_failure_backoff_s: float | None = None,
         transcode_chunk_size: int = 32,
         batch_idle_timeout_s: float = 1.0,
         poll_interval_s: float = 0.1,
@@ -259,6 +280,13 @@ class SignalConsumer:
         # still running. Set by _append_with_watchdog, cleared once it
         # returns. While set, no further append is submitted.
         self._abandoned_append: asyncio.Task | None = None
+        # Failed-append backoff cap (see the module docstring, "Failed appends
+        # back off"); None disables it. _append_failures counts consecutive
+        # failed appends (reset by a success); _append_failed marks the
+        # current xmit task's batch as failed so _xmit_batch holds after it.
+        self._append_failure_backoff_s = append_failure_backoff_s
+        self._append_failures = 0
+        self._append_failed = False
         # Messages grouped per backend.transcode_batch call: keeps the
         # event loop's dispatch cost O(groups) instead of O(messages) —
         # per-message dispatch was the serial intake limit (2026-09
@@ -280,6 +308,10 @@ class SignalConsumer:
         # messages stay un-acked). Counted separately from sink errors so a
         # hung connection is visible even though the sink never returns.
         self.append_timeouts = 0
+        # Times the signal held after a failed append, and for how long in
+        # total (seconds): the backoff is visible without reading logs.
+        self.append_backoffs = 0
+        self.append_backoff_seconds = 0.0
         # Rows/bytes decoded off the wire (before batching). Compared 1:1
         # against rows_appended/bytes_appended to spot rows dropped between
         # NATS-dequeue and durable Infino write.
@@ -1099,10 +1131,42 @@ class SignalConsumer:
         The batch reference is dropped before holding, so the only rows kept
         alive meanwhile are the ones the abandoned append thread itself has.
         """
+        self._append_failed = False
         await self._on_batch(batch)
         del batch
         if self._abandoned_append is not None:
             await self._hold_for_abandoned_append()
+        if self._append_failed:
+            await self._failure_backoff()
+
+    def _failure_delay(self) -> float | None:
+        """Backoff before the next append after ``_append_failures``
+        consecutive failures: 1 s doubling, capped, ±20% jitter."""
+        cap = self._append_failure_backoff_s
+        if cap is None or self._append_failures == 0:
+            return None
+        # Exponent capped: an outage of a day or more counts past 1024
+        # failures, where 2.0 ** n raises OverflowError.
+        steps = min(self._append_failures - 1, 30)
+        base = min(_FAILURE_BACKOFF_BASE_S * 2.0 ** steps, cap)
+        return min(base * random.uniform(0.8, 1.2), cap)
+
+    async def _failure_backoff(self) -> None:
+        """Hold the chain's in-flight slot after a failed append, so the
+        signal does not hammer a failing Infino (see module docstring,
+        "Failed appends back off"). Wakes early on stop()."""
+        delay = self._failure_delay()
+        if delay is None or self._stopped.is_set():
+            return
+        self.append_backoffs += 1
+        logger.warning(
+            "consumer[%s] %d consecutive failed append(s); holding the signal "
+            "%.1fs before the next append (JetStream keeps the backlog)",
+            self.signal, self._append_failures, delay,
+        )
+        started = time.monotonic()
+        await self._sleep_or_stop(delay)
+        self.append_backoff_seconds += time.monotonic() - started
 
     async def _hold_for_abandoned_append(self) -> None:
         """Wait for the abandoned append to return; go fatal if it never does.
@@ -1214,6 +1278,7 @@ class SignalConsumer:
                 # every append_timeout_s per signal, so the detail would be
                 # repetitive noise, and the retry policy is unchanged.
                 self.append_timeouts += 1
+                self._note_append_failure()
                 logger.warning(
                     "consumer[%s] append timed out after %gs for %d rows; leaving %d msgs un-acked for redelivery",
                     self.signal, self._append_timeout_s, table.num_rows,
@@ -1224,17 +1289,24 @@ class SignalConsumer:
                 # Append failed: do NOT ack. The messages stay un-acked
                 # so JetStream redelivers them (at-least-once). Log for
                 # the operator; the sink stats' last_error has detail.
+                self._note_append_failure()
                 logger.error(
                     "consumer[%s] append failed for %d rows; leaving %d msgs un-acked for redelivery: %s",
                     self.signal, table.num_rows, len(chunk_msgs), e,
                 )
                 return
+            self._append_failures = 0  # durable: the backoff resets
             # Ack this sub-batch BEFORE submitting the next one's append, so
             # the server-side un-acked window stays bounded by one fetch
             # chunk plus one ack chunk (see _subscribe). The append is
             # durable at this point; the next append is queued behind it in
             # the backend (serial per table by construction).
             await self._ack_messages(chunk_msgs)
+
+    def _note_append_failure(self) -> None:
+        """Count a failed append; _xmit_batch backs off after this batch."""
+        self._append_failures += 1
+        self._append_failed = True
 
     async def _append_with_watchdog(self, table: pa.Table) -> None:
         """Append one table, capping the wait at ``append_timeout_s``.

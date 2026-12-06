@@ -3,7 +3,10 @@
 Lifecycle:
 
 1. Load config from the environment (``config.load_config``).
-2. Connect to Infino, ensure the three tables exist, and build the write
+2. Connect to Infino, migrate existing tables to the generated schemas
+   (lossless changes only; an unsafe difference exits with code 3 and
+   changes nothing — see ``schema_migrate``), ensure the three tables
+   exist, and build the write
    backend (forked transcode workers when ``TRANSCODE_WORKERS > 0``) — all
    before the event loop exists, because the fork backend must be
    constructed while the process is still single-threaded.
@@ -37,6 +40,7 @@ import infino
 import nats
 import nats.js.api
 
+from . import schema_migrate
 from .batcher import Batch
 from .backend import Backend, ForkBackend, InProcessBackend
 from .config import Config, load_config
@@ -319,6 +323,7 @@ async def run(
             ack_chunk_rows=cfg.ack_chunk_rows,
             append_timeout_s=cfg.infino_timeout,
             append_wedge_timeout_s=cfg.infino_wedge_timeout,
+            append_failure_backoff_s=cfg.infino_failure_backoff,
             batch_idle_timeout_s=cfg.batch_idle_timeout_s,
             poll_interval_s=cfg.poll_interval_s,
             backlog_refresh_s=cfg.backlog_refresh_s,
@@ -430,6 +435,26 @@ def main() -> int:
         api_key=cfg.infino_key,
     )
     _ensure_database(db, cfg.infino_connect_uri())
+    # Bring existing tables up to the generated schemas (lossless changes
+    # only) before anything writes to them; an unsafe difference stops the
+    # daemon here with nothing changed. See schema_migrate.
+    try:
+        checked = schema_migrate.reconcile(
+            db,
+            {getattr(cfg, _TABLE_ATTR[sig]): SCHEMAS[sig] for sig in _TABLE_ATTR},
+            apply=True,
+        )
+        logger.info(
+            "schema check: %d existing table(s) match the bridge schema%s",
+            len(checked),
+            "" if checked else " (tables will be created)",
+        )
+    except schema_migrate.SchemaMismatchError as e:
+        logger.error("%s", e)
+        logger.error(
+            "refusing to start: run `infino-otel-schema check` for the report"
+        )
+        return schema_migrate.EXIT_UNSAFE
     sinks: dict[str, InfinoSink] = {}
     for sig in ("logs", "metrics", "traces"):
         schema, index_spec = SCHEMAS[sig]

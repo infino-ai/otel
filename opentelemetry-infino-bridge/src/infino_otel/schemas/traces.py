@@ -8,8 +8,8 @@ import pyarrow as pa
 TABLE_DEFAULT = 'otel_traces'
 
 SCHEMA = pa.schema([
-    pa.field('timestamp', pa.int64(), nullable=False),  # Span start time, nanoseconds since epoch
-    pa.field('end_timestamp', pa.int64(), nullable=False),  # Span end time, nanoseconds since epoch
+    pa.field('timestamp', pa.timestamp('ns', tz='UTC'), nullable=False),  # Span start time
+    pa.field('end_timestamp', pa.timestamp('ns', tz='UTC'), nullable=False),  # Span end time
     pa.field('name', pa.large_utf8(), nullable=False),  # Span name
     pa.field('kind', pa.int32(), nullable=True),  # SpanKind enum value
     pa.field('trace_id', pa.large_utf8(), nullable=True),  # Trace ID (hex-encoded)

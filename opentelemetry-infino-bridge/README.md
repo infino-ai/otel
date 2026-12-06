@@ -77,8 +77,8 @@ This builds two images: `infino-otel:dev` and the custom OTel Collector
 (ocb Go compile, ~1–2 min the first time, cached after). The `nats` service
 uses the official `nats:2-alpine` image.
 
-Verify the stack is up (startup ordering is healthcheck-gated:
-nats → infino-otel → collector):
+Verify the stack is up (startup ordering is gated: schema-check must exit
+0, then nats → infino-otel → collector):
 
 ```sh
 docker compose ps
@@ -86,6 +86,14 @@ docker compose ps
 # infino-otel  → healthy
 # collector    → up
 ```
+
+`schema-check` is a one-shot container that runs before the daemon on every
+`docker compose up`. When a bridge update changes the table schema, it
+migrates existing tables in place, but only with lossless changes (e.g. the
+int64 → timestamp time columns) and it never drops data. If a table differs in
+a way it cannot migrate safely, it changes nothing and `docker compose up`
+fails with `dependency failed to start`; `docker compose logs schema-check`
+shows the per-column report. See [Schema updates](#schema-updates).
 
 ### 4. Send telemetry
 
@@ -294,14 +302,15 @@ All configuration is via environment variables (set in `.env` for compose, or
 | `INFINO_DATABASE` | — | Database name, appended to `INFINO_URL` if the URL has no path. Created at startup if missing. |
 | `INFINO_TIMEOUT` | `30` | **Append watchdog**, seconds. An Infino append slower than this is treated as failed: one warning line in the log, the batch is **not** acked, and JetStream redelivers it after `ack_wait`. Bounds a hung connection — the Infino SDK exposes no request timeout, so without it a silent connection would stall that signal forever with nothing logged. Counted as `infino_otel_infino_errors_total{type="timeout"}`. `0` disables the watchdog. A timed-out batch may still have committed server-side, so its redelivery can duplicate rows (at-least-once). After a timeout the signal pauses (nothing new is fetched or appended; NATS holds the backlog) until the abandoned append returns — see `INFINO_WEDGE_TIMEOUT`. |
 | `INFINO_WEDGE_TIMEOUT` | `300` | **Wedged-append escalation**, seconds. If an append abandoned by the watchdog still has not returned after this long, the connection is treated as hung: the daemon logs `append wedged`, exits non-zero, and the container restarts with a fresh connection (un-acked messages are redelivered). Must exceed the sink's ~91 s 503-retry budget. `0` = keep waiting, never exit. |
+| `INFINO_FAILURE_BACKOFF` | `60` | **Failed-append backoff cap**, seconds. After a failed append (error or watchdog timeout; the batch stays un-acked for redelivery) the signal pauses before its next append — 1 s, 2 s, 4 s, … with ±20% jitter, up to this cap — and the first successful append resets it. NATS holds the backlog meanwhile. Keeps an Infino outage from being retried in a tight loop; visible as `infino_otel_append_backoff_seconds_total`. `0` disables it. |
 
 ### Tables
 
 | Variable | Default | Description |
 | -------- | ------- | ----------- |
-| `LOGS_TABLE` | `otel_logs` | Table for OTel logs (created if missing). |
-| `METRICS_TABLE` | `otel_metrics` | Table for OTel metrics (created if missing). |
-| `TRACES_TABLE` | `otel_traces` | Table for OTel traces (created if missing). |
+| `LOGS_TABLE` | `otel_logs` | Table for OTel logs (created if missing; migrated if older, see [Schema updates](#schema-updates)). |
+| `METRICS_TABLE` | `otel_metrics` | Table for OTel metrics (created if missing; migrated if older). |
+| `TRACES_TABLE` | `otel_traces` | Table for OTel traces (created if missing; migrated if older). |
 
 ### Ports
 
@@ -388,6 +397,7 @@ Key metrics (all carry a `signal` label: `logs` / `metrics` / `traces`):
 | `infino_otel_infino_bytes_appended_total` | counter | Bytes written to Infino. |
 | `infino_otel_infino_retries_total` | counter | Transient 503 retries. |
 | `infino_otel_infino_errors_total{type}` | counter | Errors by type (`503` / `413` / `conflict` / `timeout` / `other`). |
+| `infino_otel_append_backoff_seconds_total` | counter | Seconds the signal held after failed appends (`INFINO_FAILURE_BACKOFF`). Rising = appends are failing and the bridge is backing off. |
 | `infino_otel_sink_consecutive_append_failures` | gauge | Consecutive failed Infino appends (sustained-failure signal; resets to `0` on a successful append). |
 | `infino_otel_messages_received_total` | counter | Messages received from NATS. |
 | `infino_otel_messages_acked_total` | counter | Messages acked (durable write confirmed). |
@@ -581,6 +591,36 @@ See [DESIGN.md](docs/DESIGN.md#generated-schemas-v1) for the full column layout.
 Structured fields (attributes, resource, scope, events, links, histogram
 buckets) are stored as JSON strings in dedicated columns.
 
+Time columns (`timestamp`, `observed_timestamp`, `end_timestamp`) are
+`timestamp('ns', tz='UTC')`: OTLP's nanosecond values, unchanged, as a real
+time type (OpenSearch on Infino sees a date field). A log record with no
+event time uses its observed time.
+
+### Schema updates
+
+A table keeps the schema it was created with. When an update changes the
+bridge's schema, the next `docker compose up -d --build` migrates existing
+tables before the daemon starts (the daemon also checks at its own startup):
+
+- **Applied automatically (lossless only):** int64 → timestamp(ns, UTC), adding
+  a new column (nullable; existing rows read null), relaxing a column to
+  nullable. Logged as `WARNING ... schema migration: ...`.
+- **Refused (nothing changed in any table):** any other type change (Infino
+  itself would accept e.g. int64 → int32 and silently null the values that do
+  not fit), index changes, or a table that is mostly missing the bridge's
+  columns (likely a wrong `*_TABLE` name). The daemon does not start
+  (`schema-check` / the daemon exit 3).
+
+Tables are never dropped. To inspect without changing anything:
+
+```sh
+docker compose run --rm schema-check check   # or: infino-otel-schema check
+# exit 0 up to date, 1 safe changes pending, 3 unsafe difference
+```
+
+To keep an old table as is and start a new one, point `LOGS_TABLE` (etc.) at
+a new name.
+
 ## Delivery semantics
 
 - **At-least-once.** A NATS message is acked only after the Infino append
@@ -653,6 +693,10 @@ buckets) are stored as JSON strings in dedicated columns.
 - **Volumes:** `infino-otel` → `/data` (local Infino database); `nats-data`
   → `/data` in the NATS container (JetStream store). Both survive restarts
   and image rebuilds.
+- **`schema-check`** — one-shot container from the `infino-otel:dev` image
+  (`infino-otel-schema migrate`); migrates existing tables to the daemon's
+  schema (lossless changes only) and exits. The daemon starts only if it
+  exits 0.
 - **Graceful shutdown:** `docker stop` sends SIGTERM; the daemon flushes
   pending batches and drains in-flight appends before exiting. A fatal
   backend error (dead transcode worker) exits non-zero so the container

@@ -11,6 +11,9 @@ dependencies = [
     "prometheus-client>=0.20",
 ]
 
+[project.scripts]
+infino-otel-schema = "infino_otel.schema_migrate:main"
+
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",

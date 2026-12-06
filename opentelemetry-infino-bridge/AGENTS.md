@@ -116,6 +116,28 @@ Source: [`infino-ai/solutions` → `opentelemetry-infino-bridge/`](https://githu
     executor's work queue is unbounded and pins each parked table — letting
     the chain advance on timeout leaked 66 GB in ~24 h (2026-11-17).
 
+12. **Tables are never dropped; schema changes migrate losslessly or not at
+    all.** A changed `schemas/*.py` reaches existing tables only through
+    `schema_migrate.py`'s allow-list (int64 → timestamp(ns, UTC), add a
+    nullable column, relax to nullable), run by the one-shot `schema-check`
+    compose service and again in `main()` before the fork backend. Infino
+    itself accepts lossy type changes and silently nulls or truncates data,
+    so never widen the allow-list with a change that can lose a value, and
+    never make the daemon drop, rename or recreate a table. Any unsafe
+    difference → change nothing, exit 3.
+13. **OTLP timestamps are `timestamp('ns', tz='UTC')`.** Every OTLP time is
+    a `fixed64` `*_unix_nano`; the generator types columns from that suffix
+    and fails on any time-like proto field outside the convention. Read them
+    in Python via `cast(pa.int64())` (`.as_py()` refuses sub-µs values).
+
+14. **No tight retry loops against Infino.** Infino is read-after-write
+    asynchronous by design and is a shared cloud service: every retry path
+    must back off exponentially, with jitter, and be bounded. A failed
+    append holds the signal (`INFINO_FAILURE_BACKOFF`: 1 s doubling to
+    60 s, reset on success); schema migration retries conflicts/503s on
+    2 s → 60 s and then exits. Never add a retry that loops at a fixed
+    short interval or forever.
+
 ## Verification (ground truth)
 
 - **Lossless = exact Infino table-count deltas**, not stream sequence
@@ -174,6 +196,8 @@ src/infino_otel/
   backend.py      Backend seam: InProcessBackend / ForkBackend (transcode)
   batcher.py      rows/bytes/idle batcher
   sink.py         InfinoSink: table mgmt, batched append, retry/413-split
+  schema_migrate.py  existing tables → generated schemas (lossless only);
+                  `infino-otel-schema check|migrate` CLI
   decode.py       OTLP proto → records        otlp.py: shared helpers
   transform/      records → flat rows (per signal)
   schemas/        generated pyarrow schemas (tools/generate_schemas.py)

@@ -14,7 +14,7 @@ SCHEMA = pa.schema([
     pa.field('metric_type', pa.large_utf8(), nullable=False),  # Oneof discriminator: gauge|sum|histogram|exp_hist|summary
     pa.field('is_monotonic', pa.bool_(), nullable=True),  # Sum monotonicity flag
     pa.field('aggregation_temporal', pa.int32(), nullable=True),  # Sum aggregation temporality enum
-    pa.field('timestamp', pa.int64(), nullable=True),  # Data point time, nanoseconds since epoch
+    pa.field('timestamp', pa.timestamp('ns', tz='UTC'), nullable=True),  # Data point time
     pa.field('value', pa.float64(), nullable=True),  # Gauge/sum data point value
     pa.field('count', pa.int64(), nullable=True),  # Histogram/summary data point count
     pa.field('sum', pa.float64(), nullable=True),  # Histogram/summary data point sum

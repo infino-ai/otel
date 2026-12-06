@@ -20,3 +20,19 @@ def j(obj) -> str:
 
 def j_none() -> None:
     return None
+
+
+def rows_ns(batch) -> list[dict]:
+    """``batch.to_pylist()`` with timestamp columns as int64 ns since epoch.
+
+    The OTLP timestamp columns are ``timestamp('ns', tz='UTC')``; pyarrow's
+    ``to_pylist`` would turn them into ``datetime`` (and refuses values with
+    sub-microsecond digits), so tests compare the exact ns integers instead.
+    """
+    import pyarrow as pa
+
+    cols = [
+        c.cast(pa.int64()) if pa.types.is_timestamp(c.type) else c
+        for c in batch.columns
+    ]
+    return pa.Table.from_arrays(cols, names=batch.schema.names).to_pylist()
