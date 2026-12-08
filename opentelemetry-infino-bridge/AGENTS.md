@@ -13,7 +13,7 @@ processes**, batches rows, appends to per-signal Infino tables through a
 message only after its rows are durably appended (at-least-once, in-order per
 signal).
 
-Source: [`infino-ai/solutions` → `opentelemetry-infino-bridge/`](https://github.com/infino-ai/solutions/opentelemetry-infino-bridge) — this directory is a subdirectory of that repo; the git root is one level up (`solutions/`).
+Source: [`infino-ai/otel` → `opentelemetry-infino-bridge/`](https://github.com/infino-ai/otel/tree/main/opentelemetry-infino-bridge) — this directory is a subdirectory of that repo; the git root is one level up (`otel/`).
 
 ## Build & test
 
@@ -154,8 +154,8 @@ Source: [`infino-ai/solutions` → `opentelemetry-infino-bridge/`](https://githu
 
 ## Repo conventions
 
-- **This directory is part of the `infino-ai/solutions` git repo** (git root
-  is `solutions/`, one level up) — stage paths relative to that root and make
+- **This directory is part of the `infino-ai/otel` git repo** (git root
+  is `otel/`, one level up) — stage paths relative to that root and make
   careful, single-purpose edits.
 - **Full test before any check-in.** Do not `git add` / `git commit` any
   change (code, config, docs) until `tools/run_tests.sh full` passes with

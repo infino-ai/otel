@@ -34,8 +34,8 @@ Infino engine and cloud service.
 ### 1. Get the code
 
 ```sh
-git clone https://github.com/infino-ai/solutions.git
-cd solutions/opentelemetry-infino-bridge
+git clone https://github.com/infino-ai/otel.git
+cd otel/opentelemetry-infino-bridge
 ```
 
 ### 2. Configure
