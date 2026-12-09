@@ -16,9 +16,9 @@ FROM python:3.14-slim
 # reflects this project, not the upstream.
 LABEL org.opencontainers.image.title="infino-otel" \
       org.opencontainers.image.description="Bridge OTel logs, metrics, and traces into Infino via NATS JetStream" \
-      org.opencontainers.image.url="https://github.com/infino-ai/solutions/opentelemetry-infino-bridge" \
-      org.opencontainers.image.documentation="https://github.com/infino-ai/solutions/opentelemetry-infino-bridge" \
-      org.opencontainers.image.source="https://github.com/infino-ai/solutions/opentelemetry-infino-bridge" \
+      org.opencontainers.image.url="https://github.com/infino-ai/otel/tree/main/opentelemetry-infino-bridge" \
+      org.opencontainers.image.documentation="https://github.com/infino-ai/otel/tree/main/opentelemetry-infino-bridge" \
+      org.opencontainers.image.source="https://github.com/infino-ai/otel/tree/main/opentelemetry-infino-bridge" \
       org.opencontainers.image.vendor="Infino" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.version="0.1.0"

@@ -1,50 +1,41 @@
-# Infino Solutions Repository
+# Infino OTel
 
-This repository contains various solutions which enable Infino users to
-integrate Infino with various other systems, tools, etc. These solutions
-may be developed by Infino or third parties, and are provided on an AS-IS
-basis for users to adapt and deploy.
-
-## Available Solutions
-
-The following solutions are currently available:
+OpenTelemetry for [Infino](https://infino.ai): send OTLP logs, metrics and
+traces into Infino tables.
 
 | Path | Description |
 | ---- | ----------- |
-| `opentelemetry-infino-bridge` | Docker based Infino ingestion bridge to enable users to send OTLP streams into Infino |
+| [`opentelemetry-infino-bridge`](opentelemetry-infino-bridge) | Docker-based bridge: an OTel Collector receives OTLP and publishes it to NATS JetStream, and a daemon appends it to Infino |
+
+See the [bridge's README](opentelemetry-infino-bridge/README.md) to deploy it.
 
 ## Contributing
 
-We welcome contributions! Contributions can be made as improvements to
-existing solutions or as new solutions to novel problems. We recommend
-opening an Issue to discuss the contribution ahead of opening a PR, so
-that we can better understand the goal or underlying problem the
-solution is aiming to address.
-
-Once we have agreement on the solution goal, Infino is happy to review PRs
-in this repository.
+We welcome contributions. We recommend opening an Issue to discuss a
+contribution before opening a PR, so that we can better understand the goal or
+the underlying problem it addresses. Once we agree on the goal, Infino is happy
+to review PRs in this repository.
 
 ### Documentation
 
-All solutions must have user-friendly documentation on how they can be
-deployed by an Infino user; this is most often in the form of a `README.md`.
-We recommend that solutions provide additional documentation for developers
-or advanced user situations as appropriate. If third-party technology is
-integrated into a solution, it must be highlighted in the documentation.
+Everything here must have user-friendly documentation on how an Infino user
+deploys it, most often a `README.md`. We recommend additional documentation for
+developers or advanced use as appropriate. If third-party technology is
+integrated, the documentation must say so.
 
 ### Licensing
 
-All solutions are licensed under the [APACHE 2.0](LICENSE) license. Please
-review the license before contributing to new or existing solutions. Infino
-will not accept solutions that are licensed with viral or other restrictive
-terms; we expect all contributions to be under the APACHE 2.0 license.
+This repository is licensed under the [APACHE 2.0](LICENSE) license. Please
+review the license before contributing. Infino will not accept contributions
+licensed with viral or other restrictive terms; we expect all contributions to
+be under the APACHE 2.0 license.
 
-Please do not add third-party software to this repository, especially
-if it contains incompatible licenses; if third-party software is required
-as a dependency, we recommend:
+Please do not add third-party software to this repository, especially if it
+carries an incompatible license. If third-party software is required as a
+dependency:
 
-1. Third-party software should be downloaded at runtime by the package
-   automation, such as using a `docker-compose.yml` or shell script.
-1. It must be clear to users that third-party software is required,
-   with links provided to the documentation for the software so that
-   users can decide for themselves if they can take the dependency.
+1. It should be downloaded at runtime by the package automation, such as a
+   `docker-compose.yml` or shell script.
+1. It must be clear to users that the third-party software is required, with
+   links to its documentation so that users can decide for themselves whether
+   they can take the dependency.
